@@ -3,6 +3,7 @@
 import { Injectable, inject } from '@angular/core';
 import { DailyZReportSnapshot, WaiterVaultSession } from '../modals/restaurant-pos.modals';
 import { TenantContextService } from './tenant-context.service';
+import { FiscalTransaction, FiscalMode } from '../modals/fiscal.model';
 
 @Injectable({
   providedIn: 'root'
@@ -336,5 +337,97 @@ export class ThermalPrinterService {
       `);
       printWin.document.close();
     }
+  }
+
+  public printFiscalReceipt(
+    tx: FiscalTransaction,
+    tableLabel: string,
+    waiterName: string = 'Ταμείο'
+  ): void {
+    const isSigned = Boolean(tx.signature || tx.mark);
+    const title = isSigned
+      ? tx.receiptType === '11.1'
+        ? 'ΑΠΟΔΕΙΞΗ ΛΙΑΝΙΚΗΣ ΠΩΛΗΣΗΣ (11.1)'
+        : 'ΑΠΟΔΕΙΞΗ ΠΑΡΟΧΗΣ ΥΠΗΡΕΣΙΩΝ (11.2)'
+      : 'ΔΕΛΤΙΟ ΠΑΡΑΓΓΕΛΙΑΣ (ΜΗ ΦΟΡΟΛΟΓΙΚΟ)';
+
+    const qrImageUrl = tx.qrUrl
+      ? `https://api.qrserver.com/v1/create-qr-code/?size=130x130&data=${encodeURIComponent(tx.qrUrl)}`
+      : '';
+
+    const itemsHtml = tx.items
+      .map(
+        (i) => `
+        <div class="item-row">
+          <span>${i.quantity}x ${i.name} (${i.vatRate}%)</span>
+          <span>€${(i.price * i.quantity).toFixed(2)}</span>
+        </div>`
+      )
+      .join('');
+
+    const vatHtml = tx.vatAmounts
+      .map(
+        (v) => `
+        <div class="item-row" style="font-size:11px;">
+          <span>ΦΠΑ ${v.rate}% (Καθ: €${v.net.toFixed(2)})</span>
+          <span>€${v.vat.toFixed(2)}</span>
+        </div>`
+      )
+      .join('');
+
+    const printWin = window.open('', '_blank', 'width=400,height=700');
+    if (!printWin) return;
+
+    printWin.document.write(`
+      <!DOCTYPE html>
+      <html lang="el">
+      <head>
+        <meta charset="UTF-8">
+        <title>${title}</title>
+        <style>
+          @page { size: 80mm auto; margin: 0; }
+          body { font-family: 'Courier New', monospace; width: 72mm; margin: 0 auto; padding: 10px 4px; font-size: 12px; color: #000; }
+          .text-center { text-align: center; }
+          .font-bold { font-weight: bold; }
+          .divider { border-top: 1px dashed #000; margin: 7px 0; }
+          .item-row { display: flex; justify-content: space-between; margin-bottom: 3px; }
+          .header-title { font-size: 15px; font-weight: bold; }
+        </style>
+      </head>
+      <body>
+        ${this.getStoreHeaderHtml(title)}
+        <div class="divider"></div>
+        <div><strong>Παραστατικό:</strong> ${tx.localOrderId}</div>
+        <div><strong>Θέση:</strong> ${tableLabel} | <strong>Χειριστής:</strong> ${waiterName}</div>
+        <div><strong>Ημ/νία:</strong> ${new Date(tx.timestamp).toLocaleString('el-GR')}</div>
+        <div><strong>Πληρωμή:</strong> ${tx.paymentMethod}</div>
+        <div class="divider"></div>
+        ${itemsHtml}
+        <div class="divider"></div>
+        ${vatHtml}
+        <div class="divider"></div>
+        <div class="item-row font-bold" style="font-size:15px;">
+          <span>ΣΥΝΟΛΟ:</span>
+          <span>€${tx.totalGross.toFixed(2)}</span>
+        </div>
+        <div class="divider"></div>
+        ${
+          isSigned
+            ? `<div style="font-size:10px; word-break:break-all;">
+                ${tx.signature ? `<div><strong>ΠΑΗΨΣ:</strong> ${tx.signature}</div>` : ''}
+                ${tx.mark ? `<div><strong>ΜΑΡΚ:</strong> ${tx.mark}</div>` : ''}
+                ${tx.uid ? `<div><strong>UID:</strong> ${tx.uid}</div>` : ''}
+              </div>
+              ${qrImageUrl ? `<div class="text-center" style="margin-top:8px;"><img src="${qrImageUrl}" width="120" height="120" /></div>` : ''}`
+            : `<div class="text-center" style="font-size:10px;">
+                ${tx.fiscalMode === 'FHM' ? 'ΕΚΚΡΕΜΕΙ ΣΗΜΑΝΣΗ ΦΗΜ (OFFLINE QUEUE)' : 'ΜΗ ΦΟΡΟΛΟΓΙΚΟ ΠΑΡΑΣΤΑΤΙΚΟ'}
+              </div>`
+        }
+        <div class="text-center" style="margin-top:12px; font-size:10px;">ΕΥΧΑΡΙΣΤΟΥΜΕ!</div>
+        <script>window.onload = function() { window.print(); setTimeout(function() { window.close(); }, 500); };</script>
+      </body>
+      </html>
+    `);
+    printWin.document.close();
   }
 }

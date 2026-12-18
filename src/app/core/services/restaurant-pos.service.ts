@@ -4,6 +4,7 @@ import { Injectable, signal, computed, inject, NgZone, effect } from '@angular/c
 import { Router } from '@angular/router';
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { environment } from '../../../environments/environments';
+import { FiscalSyncService } from './fiscal-sync.service';
 import {
   getFirestore,
   collection,
@@ -19,11 +20,13 @@ import {
   where,
   Unsubscribe
 } from 'firebase/firestore';
-
+import { FiscalMode } from '../modals/fiscal.model';
+import { FhmBridgeService, FhmIssueResult } from './fhm-bridge.service';
 import { InventoryService } from './inventory.service';
 import { AuthShiftService } from './auth-shift.service';
 import { TableOrderService } from './table-order.service';
 import { TenantContextService } from './tenant-context.service';
+import { ThermalPrinterService } from './thermal-printer.service';
 
 import {
   Employee,
@@ -60,6 +63,11 @@ export class RestaurantPosService {
   public tenantContext = inject(TenantContextService);
   public db: any = null;
   private router = inject(Router);
+  private fhmBridge = inject(FhmBridgeService);
+
+  private fiscalSync = inject(FiscalSyncService);
+  private thermalPrinter = inject(ThermalPrinterService);
+  public fiscalMode = signal<FiscalMode>(this.loadInitialFiscalMode());
 
   // Active Listeners Lifecycle Trackers
   private activeVaultsUnsub: Unsubscribe | null = null;
@@ -312,6 +320,11 @@ export class RestaurantPosService {
     this.tableOrderService.initFirestoreSync(this.db, () => emp || this.currentEmployee());
     this.initVaultsSync();
     this.initFinancialListeners();
+
+    const { storeId } = this.getActiveTenantAndStore();
+    if (storeId) {
+      void this.ensureTakeawayTableExists(storeId);
+    }
   }
 
   public getActiveTenantAndStore(): { tenantId: string; storeId: string } {
@@ -1027,6 +1040,7 @@ export class RestaurantPosService {
           `Μερική Είσπραξη €${sale.grandTotal.toFixed(2)} (${method}) - Τραπέζι #${sale.tableNumber}`,
           sale.tableNumber
         );
+        await this.issueAndPrintFiscalSale(sale);
       }
     );
   }
@@ -1098,11 +1112,8 @@ export class RestaurantPosService {
           });
         }
 
-        await this.tableOrderService.updateTable(tableId, {
-          status: 'FREE',
-          currentTotal: 0,
-          activeOrder: undefined
-        });
+        // Explicitly clears activeOrder: null and status: 'FREE' in Firestore
+        await this.tableOrderService.clearTableWithoutSale(tableId);
       } else {
         await this.tableOrderService.updateTable(tableId, {
           currentTotal: remainingTotal,
@@ -1120,6 +1131,8 @@ export class RestaurantPosService {
         `Εξόφληση Μεριδίου €${settledAmount.toFixed(2)} (${method}) - Τραπέζι #${saleRecord.tableNumber} (Υπόλοιπο: €${remainingTotal.toFixed(2)})`,
         saleRecord.tableNumber
       );
+
+      await this.issueAndPrintFiscalSale(saleRecord);
 
       return { success: true, remainingTotal };
     } catch (err) {
@@ -1172,6 +1185,7 @@ export class RestaurantPosService {
         `Εξόφληση €${sale.grandTotal.toFixed(2)} (${paymentMethod}) - Τραπέζι #${sale.tableNumber} [Ταμείο: ${targetVault.waiterName}]`,
         sale.tableNumber
       );
+      await this.issueAndPrintFiscalSale(sale);
     });
   }
 
@@ -1365,5 +1379,174 @@ export class RestaurantPosService {
     if (this.db) {
       setDoc(doc(this.db, 'auditLogs', newLog.id), cleanUndefined(newLog)).catch(() => {});
     }
+  }
+
+  private isExs2Enabled(): boolean {
+    const sync = this.fiscalSync as any;
+    if (typeof sync?.fiscalMode === 'function') {
+      return sync.fiscalMode() === 'FISCAL_EXS2';
+    }
+    if (sync?.config?.fiscalMode) {
+      return sync.config.fiscalMode === 'FISCAL_EXS2';
+    }
+    return (
+      typeof window !== 'undefined' &&
+      window.localStorage.getItem('maranth_estiasi_fiscal_mode') === 'FISCAL_EXS2'
+    );
+  }
+
+  private mapEstiasiVatCode(ratePercent: number): number {
+    // 1 = 6%, 2 = 13%, 3 = 24%, 4 = 0%
+    if (ratePercent === 6) return 1;
+    if (ratePercent === 24) return 3;
+    if (ratePercent === 0) return 4;
+    return 2; // Default 13% for Estiasi
+  }
+
+  private async issueAndPrintFiscalSale(sale: SaleRecord): Promise<void> {
+    const isTakeaway =
+      sale.tableId === 'takeaway-counter' ||
+      String(sale.tableId || '').endsWith('takeaway-counter') ||
+      Number(sale.tableNumber) === 99;
+    const receiptType = isTakeaway ? '11.1' : '11.2';
+    const currentMode = this.fiscalMode();
+    const isExs2Mode = currentMode === 'FISCAL_EXS2';
+
+    const vatMap = new Map<number, { net: number; vat: number }>();
+    const items = (sale.items || [])
+      .filter((i: any) => i.status !== 'VOIDED')
+      .map((i: any) => {
+        const qty = Number(i.quantity || 1);
+        const unitGross = Number(i.finalItemPrice ?? i.unitPrice ?? i.price ?? 0);
+        const rate = Number(i.taxRate ?? 13);
+        const lineGross = unitGross * qty;
+        const lineNet = Number((lineGross / (1 + rate / 100)).toFixed(2));
+        const lineVat = Number((lineGross - lineNet).toFixed(2));
+
+        const prev = vatMap.get(rate) || { net: 0, vat: 0 };
+        vatMap.set(rate, {
+          net: Number((prev.net + lineNet).toFixed(2)),
+          vat: Number((prev.vat + lineVat).toFixed(2)),
+        });
+
+        return {
+          name: i.productName || i.name || 'Είδος',
+          quantity: qty,
+          price: unitGross,
+          vatRate: rate,
+        };
+      });
+
+    // Equal-split partial bill check (when sale.grandTotal differs from full items sum)
+    const isEqualSplit =
+      vatMap.size === 0 ||
+      Math.abs(items.reduce((s, x) => s + x.price * x.quantity, 0) - sale.grandTotal) >= 0.05;
+
+    const vatAmounts = !isEqualSplit
+      ? Array.from(vatMap.entries()).map(([rate, v]) => ({ rate, net: v.net, vat: v.vat }))
+      : [{ rate: 13, net: sale.subtotalNet, vat: sale.totalTax }];
+
+    const effectiveItems =
+      !isEqualSplit && items.length > 0
+        ? items
+        : [{ name: 'Μερίδιο Λογαριασμού', quantity: 1, price: sale.grandTotal, vatRate: 13 }];
+
+    // 1. Hardware FHM (eXS II via Maranth Bridge) when FISCAL_EXS2 is active
+    let bridgeResult: FhmIssueResult | null = null;
+    if (isExs2Mode) {
+      bridgeResult = await this.fhmBridge.issueReceipt({
+        paymentMethod: sale.paymentMethod === 'CARD' ? 'CARD' : 'CASH',
+        totalAmount: Number(sale.grandTotal.toFixed(2)),
+        items: effectiveItems.map((item) => ({
+          name: item.name,
+          quantity: item.quantity,
+          price: Number(item.price.toFixed(2)),
+          vatRate: this.mapEstiasiVatCode(item.vatRate),
+        })),
+      });
+
+      if (!bridgeResult.ok) {
+        throw new Error(bridgeResult.error || 'Ο φορολογικός μηχανισμός (eXS II) δεν απάντησε.');
+      }
+    }
+
+    // 2. Keep existing myDATA / FiscalSync record & thermal printer flow
+    const tx = await this.fiscalSync.processSale({
+      localOrderId: sale.id,
+      storeCode: sale.storeId || 'store-1',
+      timestamp: Date.now(),
+      fiscalMode: (isExs2Mode ? 'FISCAL_EXS2' : 'NONE') as any,
+      receiptType,
+      paymentMethod: sale.paymentMethod,
+      totalGross: sale.grandTotal,
+      vatAmounts,
+      items: effectiveItems,
+    });
+
+    if (!isExs2Mode) {
+      const tableLabel = isTakeaway ? 'Takeaway #99' : `Τραπέζι #${sale.tableNumber}`;
+      this.thermalPrinter.printFiscalReceipt(tx, tableLabel, sale.waiterName);
+    }
+  }
+
+  private loadInitialFiscalMode(): FiscalMode {
+    const storeMode = (this as any).tenantContext?.activeStore?.()?.fiscalMode;
+    if (storeMode) return storeMode;
+
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem('maranth_estiasi_fiscal_mode') as FiscalMode | null;
+      if (saved) return saved;
+    }
+    return 'NONE';
+  }
+
+  public setFiscalMode(mode: FiscalMode): void {
+    this.fiscalMode.set(mode);
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('maranth_estiasi_fiscal_mode', mode);
+    }
+  }
+
+  public async ensureTakeawayTableExists(targetStoreId?: string): Promise<Table> {
+    const { tenantId, storeId } = this.getActiveTenantAndStore();
+    const resolvedStoreId = targetStoreId || storeId;
+
+    const existing = this.tables().find(
+      (t) =>
+        t.id === `${resolvedStoreId}_takeaway-counter` ||
+        t.id.endsWith('takeaway-counter') ||
+        t.zone === 'Takeaway' ||
+        String(t.number) === '99'
+    );
+    if (existing) return existing;
+
+    const takeawayId = `${resolvedStoreId}_takeaway-counter`;
+    const takeawayTable: Table = {
+      id: takeawayId,
+      tenantId,
+      storeId: resolvedStoreId,
+      number: 99,
+      tableNumber: '99',
+      name: 'Takeaway #99',
+      zone: 'Takeaway',
+      section: 'TAKEAWAY',
+      seats: 1,
+      status: 'FREE',
+      currentTotal: 0
+    } as Table;
+
+    // Optimistically add to local signal so order-terminal opens immediately
+    this.tableOrderService.tables.update((list) => [
+      ...list.filter((t) => t.id !== takeawayId),
+      takeawayTable
+    ]);
+
+    if (this.db) {
+      await setDoc(doc(this.db, 'tables', takeawayId), cleanUndefined(takeawayTable), { merge: true }).catch((err) => {
+        console.error('Error creating Takeaway #99 table:', err);
+      });
+    }
+
+    return takeawayTable;
   }
 }

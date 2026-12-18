@@ -6,7 +6,7 @@ import { VaultClosureModalComponent } from '../staff/components/vault-closure-mo
 import { FormsModule } from '@angular/forms';
 import { TenantContextService } from '../../core/services/tenant-context.service';
 import { Router } from '@angular/router';
-import { RestaurantPosService } from '../../core/services/restaurant-pos.service';
+import { FhmBridgeService } from '../../core/services/fhm-bridge.service';import { RestaurantPosService } from '../../core/services/restaurant-pos.service';
 import { RestaurantTable, WaiterVaultSession } from '../../core/modals/restaurant-pos.modals';
 
 export type TableVisualStatus = 'FREE' | 'PENDING' | 'PREPARING' | 'READY_TO_SERVE' | 'BILL_PRINTED' | 'RESERVED';
@@ -23,6 +23,10 @@ export class FloorPlanComponent {
   private router = inject(Router);
   public tenantContext = inject(TenantContextService);
 
+  public fhmBridge = inject(FhmBridgeService);
+  public showBridgeMenu = signal(false);
+  public customBridgeInput = signal('');
+
   public closingVault = signal<WaiterVaultSession | null>(null);
   public selectedZone = signal<string>('ALL');
   public selectingVaultForSettlement = signal<{ tableId: string; method: 'CASH' | 'CARD' } | null>(null);
@@ -31,16 +35,34 @@ export class FloorPlanComponent {
     const all = this.posService.tables().filter(t =>
       !t.id.endsWith('takeaway-counter') &&
       t.zone !== 'Takeaway' &&
+      t.section !== 'TAKEAWAY' &&
       String(t.number) !== '99'
     );
     const zone = this.selectedZone();
 
-    const result = zone === 'ALL' 
-      ? all 
+    const result = zone === 'ALL'
+      ? all
       : all.filter(t => (t.zone === zone || t.section === zone));
 
     return this.sortTables(result);
   });
+
+  ngOnInit(): void {
+    this.fhmBridge.startHealthMonitor(() => this.posService.fiscalMode() === 'FISCAL_EXS2');
+    const storeId = this.tenantContext.currentStoreId();
+    if (storeId) {
+      void this.posService.ensureTakeawayTableExists(storeId);
+    }
+  }
+
+  ngOnDestroy(): void {
+    this.fhmBridge.stopHealthMonitor();
+  }
+
+  public applyBridgeUrl(url: string): void {
+    this.fhmBridge.setBridgeUrl(url);
+    this.showBridgeMenu.set(false);
+  }
 
   public onTableSelect(table: RestaurantTable, event?: Event): void {
     if (event) {
@@ -53,7 +75,7 @@ export class FloorPlanComponent {
     this.router.navigate(['/t', slug, 'order', table.id]);
   }
 
-  public openTakeaway(event?: Event): void {
+  public async openTakeaway(event?: Event): Promise<void> {
     if (event) {
       event.stopPropagation();
       event.stopImmediatePropagation();
@@ -62,15 +84,18 @@ export class FloorPlanComponent {
     const slug = this.tenantContext.currentTenantId() || 'coffee-shop-demo';
     const storeId = this.tenantContext.currentStoreId() || slug;
 
-    const takeawayTable = this.posService.tables().find(t =>
+    let takeawayTable = this.posService.tables().find(t =>
       t.id === `${storeId}_takeaway-counter` ||
       t.id.endsWith('takeaway-counter') ||
       t.zone === 'Takeaway' ||
       String(t.number) === '99'
     );
 
-    const targetId = takeawayTable?.id || `${storeId}_takeaway-counter`;
-    this.router.navigate(['/t', slug, 'order', targetId]);
+    if (!takeawayTable) {
+      takeawayTable = await this.posService.ensureTakeawayTableExists(storeId);
+    }
+
+    this.router.navigate(['/t', slug, 'order', takeawayTable.id]);
   }
 
   public handleManagerSettlement(tableId: string, method: 'CASH' | 'CARD', event?: Event): void {
@@ -166,6 +191,13 @@ export class FloorPlanComponent {
     if (event) {
       event.stopPropagation();
       event.stopImmediatePropagation();
+    }
+    if (this.posService.fiscalMode() === 'FISCAL_EXS2') {
+      const bridgeReady = await this.fhmBridge.checkHealth();
+      if (!bridgeReady) {
+        alert('⛔ Ο Φορολογικός Μηχανισμός (FHM Bridge) είναι εκτός σύνδεσης! Ελέγξτε το bridge ή το καλώδιο eXS II.');
+        return;
+      }
     }
 
     const table = this.posService.tables().find(t => t.id === tableId);

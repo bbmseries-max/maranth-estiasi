@@ -20,6 +20,14 @@ export const routes: Routes = [
     redirectTo: 't/:tenantSlug/login'
   },
   {
+    path: 't/:tenantSlug/fiscal-settings',
+    canActivate: [tenantExistsGuard, roleGuard],
+    loadComponent: () => import('./features/settings/fiscal-settings.component')
+      .then(m => m.FiscalSettingsComponent),
+    data: { roles: ['MANAGER', 'ADMIN', 'OWNER'] },
+    title: 'Maranth Estiasi - ΦΗΜ / myDATA'
+  },
+  {
     path: 't/:tenantSlug/login',
     canActivate: [tenantExistsGuard],
     loadComponent: () => import('./features/auth/waiter-login.component')

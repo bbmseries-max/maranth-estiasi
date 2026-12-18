@@ -1,6 +1,7 @@
 // src/app/core/services/tenant-context.service.ts
 
 import { Injectable, signal, computed, inject } from '@angular/core';
+import { FiscalMode } from '../modals/fiscal.model';
 import { Firestore, doc, onSnapshot, Unsubscribe } from '@angular/fire/firestore';
 
 export interface StoreSubscriptionSnapshot {
@@ -26,6 +27,9 @@ export interface StoreProfile {
   isDemo?: boolean;
   isActive?: boolean;
   subscription?: StoreSubscriptionSnapshot;
+  fiscalMode?: FiscalMode;
+  fhmEndpoint?: string;
+  fhmPayloadFormat?: 'json' | 'form';
 }
 
 @Injectable({
@@ -34,6 +38,44 @@ export interface StoreProfile {
 export class TenantContextService {
   private readonly firestore = inject(Firestore, { optional: true });
   private tenantDocUnsub: Unsubscribe | null = null;
+  private fiscalSettingsVersion = signal<number>(0);
+
+  private loadLocalFiscalSettings(tenantId: string, storeId: string): {
+    fiscalMode: FiscalMode;
+    fhmEndpoint: string;
+    fhmPayloadFormat: 'json' | 'form';
+  } {
+    try {
+      const raw = localStorage.getItem(`maranth_estiasi_fiscal_${tenantId}_${storeId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          fiscalMode: parsed.fiscalMode || 'NONE',
+          fhmEndpoint: parsed.fhmEndpoint || 'http://127.0.0.1:18080/fhm/issue',
+          fhmPayloadFormat: parsed.fhmPayloadFormat || 'json',
+        };
+      }
+    } catch {}
+    return {
+      fiscalMode: 'NONE',
+      fhmEndpoint: 'http://127.0.0.1:18080/fhm/issue',
+      fhmPayloadFormat: 'json',
+    };
+  }
+
+  public updateActiveStoreFiscal(settings: {
+    fiscalMode: FiscalMode;
+    fhmEndpoint: string;
+    fhmPayloadFormat: 'json' | 'form';
+  }): void {
+    const tenant = this.currentTenantId();
+    const store = this.currentStoreId();
+    localStorage.setItem(
+      `maranth_estiasi_fiscal_${tenant}_${store}`,
+      JSON.stringify(settings)
+    );
+    this.fiscalSettingsVersion.update((v) => v + 1);
+  }
 
   public readonly registeredStores: StoreProfile[] = [
     {
@@ -94,25 +136,24 @@ export class TenantContextService {
   public firestoreTenantProfile = signal<StoreProfile | null>(this.loadCachedProfile());
 
   public activeStore = computed<StoreProfile>(() => {
+    this.fiscalSettingsVersion(); // track local updates
     const tenant = this.currentTenantId();
     const store = this.currentStoreId();
+    const fiscal = this.loadLocalFiscalSettings(tenant, store);
 
-    // 1. Prioritize live Firestore tenant document (/tenants/{slug})
     const liveProfile = this.firestoreTenantProfile();
     if (liveProfile && liveProfile.tenantId === tenant) {
-      return liveProfile;
+      return { ...liveProfile, ...fiscal };
     }
 
-    // 2. Fallback to built-in registeredStores if found
     const staticMatch =
       this.registeredStores.find(s => s.tenantId === tenant && (!store || s.storeId === store)) ||
       this.registeredStores.find(s => s.tenantId === tenant);
 
     if (staticMatch) {
-      return staticMatch;
+      return { ...staticMatch, ...fiscal };
     }
 
-    // 3. Dynamic non-demo placeholder while Firestore resolves
     const cleanTitle = tenant
       .split('-')
       .map(w => (w ? w[0].toUpperCase() + w.slice(1) : ''))
@@ -129,7 +170,8 @@ export class TenantContextService {
       afm: '',
       doy: '',
       address: '',
-      phone: ''
+      phone: '',
+      ...fiscal,
     };
   });
 

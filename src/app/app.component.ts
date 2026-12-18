@@ -6,6 +6,7 @@ import { MenuSeederService } from './core/services/menu-seeder.service';
 import { AutoLogoutService } from './core/services/auto-logout.service';
 import { RestaurantPosService } from './core/services/restaurant-pos.service';
 import { AuthShiftService } from './core/services/auth-shift.service';
+import { FiscalSyncService } from './core/services/fiscal-sync.service';
 import { ConnectionStatusService } from './core/services/connection-status.service';
 
 @Component({
@@ -20,6 +21,7 @@ export class AppComponent implements OnInit {
   private router = inject(Router);
   public tenantContext = inject(TenantContextService);
   public connectionService = inject(ConnectionStatusService);
+  public fiscalSync = inject(FiscalSyncService);
 
   public posService = inject(RestaurantPosService);
   public authShiftService = inject(AuthShiftService);

@@ -3,6 +3,7 @@
 import { Component, inject, signal, NgZone, computed, OnInit } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
+import { FhmBridgeService } from '../../core/services/fhm-bridge.service';
 import { Router, ActivatedRoute, RouterLink } from '@angular/router';
 import { RestaurantPosService } from '../../core/services/restaurant-pos.service';
 import { ThermalPrinterService } from '../../core/services/thermal-printer.service';
@@ -42,6 +43,7 @@ export class OrderTerminalComponent implements OnInit {
 
   // Concurrency & Processing Guard
   public isProcessing = signal<boolean>(false);
+  private fhmBridge = inject(FhmBridgeService);
 
   // Navigation & Search Signals
   public activeTableId = signal<string | null>(null);
@@ -98,17 +100,17 @@ export class OrderTerminalComponent implements OnInit {
       return table as RestaurantTable;
     }
 
-    if (id === 'takeaway-counter') {
+    if (id === 'takeaway-counter' || id.endsWith('takeaway-counter')) {
       return {
-        id: 'takeaway-counter',
+        id,
         tenantId: currentTenant,
         storeId: currentStore,
         number: '99',
         tableNumber: '99',
-        name: '🛍️ Takeaway / Πακέτο',
+        name: '🛍️ Takeaway #99',
         seats: 1,
         capacity: 1,
-        section: 'BAR',
+        section: 'TAKEAWAY',
         zone: 'Takeaway',
         status: 'FREE',
         currentTotal: 0
@@ -476,6 +478,14 @@ export class OrderTerminalComponent implements OnInit {
       return;
     }
 
+    if (this.posService.fiscalMode() === 'FISCAL_EXS2') {
+      const bridgeReady = await this.fhmBridge.checkHealth();
+      if (!bridgeReady) {
+        alert('⛔ Ο Φορολογικός Μηχανισμός (FHM Bridge) είναι εκτός σύνδεσης! Ελέγξτε το bridge ή το καλώδιο eXS II.');
+        return;
+      }
+    }
+
     this.isProcessing.set(true);
     try {
       await this.posService.settleTablePayment(tableId, method);
@@ -633,8 +643,8 @@ export class OrderTerminalComponent implements OnInit {
 
   public equalSplitPerPersonAmount = computed<number>(() => {
     const table = this.activeTable();
-    const total = Number(table?.activeOrder?.grandTotal || table?.currentTotal || 0);
-    const parts = Math.max(2, this.equalSplitParts());
+    const total = Number(table?.activeOrder?.grandTotal ?? table?.currentTotal ?? 0);
+    const parts = Math.max(1, Number(this.equalSplitParts() || 1));
     return Number((total / parts).toFixed(2));
   });
 
@@ -643,13 +653,31 @@ export class OrderTerminalComponent implements OnInit {
     const amount = this.equalSplitPerPersonAmount();
     if (!tableId || amount <= 0 || this.isProcessing()) return;
 
+    if (this.posService.fiscalMode() === 'FISCAL_EXS2') {
+      const bridgeReady = await this.fhmBridge.checkHealth();
+      if (!bridgeReady) {
+        alert('⛔ Ο Φορολογικός Μηχανισμός (FHM Bridge) είναι εκτός σύνδεσης! Ελέγξτε το bridge ή το καλώδιο eXS II.');
+        return;
+      }
+    }
+
     this.isProcessing.set(true);
     try {
       const res = await this.posService.settleEqualSplitAmount(tableId, amount, method);
       if (res?.success) {
-        if (res.remainingTotal <= 0.01) {
+        const updatedTable = this.activeTable();
+        const isDone =
+          res.remainingTotal <= 0.01 ||
+          !updatedTable ||
+          updatedTable.status === 'FREE' ||
+          !updatedTable.activeOrder;
+
+        if (isDone) {
           this.showSplitBillModal.set(false);
           this.router.navigate(['/t', this.currentSlug(), 'floor-plan'], { replaceUrl: true });
+        } else {
+          // Decrement remaining people so the next share divides the exact remaining total
+          this.equalSplitParts.update(parts => Math.max(1, parts - 1));
         }
       } else {
         alert('Σφάλμα κατά την πληρωμή μεριδίου.');
