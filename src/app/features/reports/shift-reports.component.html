@@ -123,34 +123,53 @@
 
         </div>
 
-        <!-- MAIN Z-REPORT BREAKDOWN PANEL -->
+       <!-- MAIN Z-REPORT BREAKDOWN PANEL -->
         <div class="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl flex flex-col gap-6">
-          <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 border-b border-slate-800 pb-5">
-            <div>
-              <h2 class="text-base font-black text-white uppercase tracking-wider m-0 flex items-center gap-2">
-                <span>📊</span>
-                <span>Ημερήσια Οικονομική Ανακεφαλαίωση (Z-Report)</span>
-              </h2>
-              <span class="text-xs text-slate-400 mt-0.5 block">Συνολική εικόνα ταμείου και ανάλυση συντελεστών ΦΠΑ</span>
+          <div class="flex flex-col gap-4 border-b border-slate-800 pb-5">
+            <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+              <div>
+                <h2 class="text-base font-black text-white uppercase tracking-wider m-0 flex items-center gap-2">
+                  <span>📊</span>
+                  <span>Ημερήσια Οικονομική Ανακεφαλαίωση (Εσωτερικό X / Z)</span>
+                </h2>
+                <span class="text-xs text-slate-400 mt-0.5 block">Συνολική εικόνα ταμείου, διαφορά βαρδιών και ανάλυση ΦΠΑ</span>
+              </div>
+
+              <div class="flex items-center gap-2 self-stretch sm:self-auto">
+                <button (click)="printCurrentZReport()"
+                        class="flex-1 sm:flex-initial px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs shadow-md transition-all active:scale-95 cursor-pointer flex items-center justify-center gap-2">
+                  <span>🖨️</span>
+                  <span>Εκτύπωση X-Report</span>
+                </button>
+
+                <button (click)="closeBusinessDay()"
+                        [disabled]="!canCloseDay()"
+                        class="flex-1 sm:flex-initial px-4 py-2.5 rounded-xl font-black text-xs shadow-md transition-all flex items-center justify-center gap-2"
+                        [ngClass]="canCloseDay()
+                          ? 'bg-red-600 hover:bg-red-500 text-white active:scale-95 cursor-pointer'
+                          : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed opacity-70'">
+                  <span>🔒</span>
+                  <span>Αποδοχή & Κλείσιμο Z</span>
+                </button>
+              </div>
             </div>
 
-            <div class="flex items-center gap-2 self-stretch sm:self-auto">
-              <button (click)="closeBusinessDay()"
-                      class="flex-1 sm:flex-initial px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-black text-xs shadow-md transition-all active:scale-95 cursor-pointer flex items-center justify-center gap-2">
-                <span>🔒</span>
-                <span>Κλείσιμο Ημέρας & Z</span>
-              </button>
-
-              <button (click)="printCurrentZReport()"
-                      class="flex-1 sm:flex-initial px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs shadow-md transition-all active:scale-95 cursor-pointer flex items-center justify-center gap-2">
-                <span>🖨️</span>
-                <span>Εκτύπωση Z</span>
-              </button>
-            </div>
+            <!-- OPEN VAULTS GUARDRAIL BANNER -->
+            @if (openVaultCount() > 0) {
+              <div class="bg-amber-500/10 border border-amber-500/40 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <span class="text-amber-300 font-bold flex items-center gap-2">
+                  <span>⚠️</span>
+                  <span>Υπάρχουν ακόμη <strong>{{ openVaultCount() }}</strong> ανοιχτά ταμεία σερβιτόρων. Κλείστε τα πρώτα πριν το τελικό Z-Report.</span>
+                </span>
+                <button (click)="activeTab.set('VAULTS')"
+                        class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] cursor-pointer shrink-0">
+                  Προβολή Ταμείων →
+                </button>
+              </div>
+            }
           </div>
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
-            
             <!-- CASH & CARD REVENUE BREAKDOWN -->
             <div class="bg-slate-950 border border-slate-800/80 rounded-2xl p-5 flex flex-col gap-3">
               <span class="font-bold text-amber-400 uppercase tracking-wider border-b border-slate-800 pb-2 flex items-center gap-2">
@@ -161,12 +180,19 @@
                 <span class="font-bold text-white font-mono">€{{ totalStartingFloats().toFixed(2) }}</span>
               </div>
               <div class="flex justify-between items-center text-slate-300 py-1">
-                <span>Eισπράξεις Μετρητών:</span>
+                <span>Εισπράξεις Μετρητών:</span>
                 <span class="font-bold text-emerald-400 font-mono">€{{ totalCashInVaults().toFixed(2) }}</span>
               </div>
               <div class="flex justify-between items-center text-slate-300 py-1">
                 <span>Εισπράξεις Καρτών / POS:</span>
                 <span class="font-bold text-sky-400 font-mono">€{{ totalCardInVaults().toFixed(2) }}</span>
+              </div>
+              <div class="flex justify-between items-center text-slate-300 py-1">
+                <span>Συνολική Διαφορά Ταμείων (Variance):</span>
+                <span class="font-bold font-mono"
+                      [ngClass]="totalVarianceInWindow() === 0 ? 'text-emerald-400' : (totalVarianceInWindow() < 0 ? 'text-red-400' : 'text-amber-400')">
+                  €{{ totalVarianceInWindow().toFixed(2) }}
+                </span>
               </div>
               <div class="flex justify-between items-center pt-3 border-t border-slate-800 font-black text-sm text-white">
                 <span>Σύνολο Ακαθάριστων Εισπράξεων:</span>
@@ -201,7 +227,6 @@
                 <span class="text-purple-400 font-mono text-base">€{{ vat.totalNet.toFixed(2) }}</span>
               </div>
             </div>
-
           </div>
         </div>
 
@@ -421,16 +446,34 @@
                     <td class="py-3.5 px-3 font-black text-emerald-400 font-mono">
                       {{ activeShift ? ('€' + wage.toFixed(2)) : '-' }}
                     </td>
-                    <td class="py-3.5 px-3 text-center">
+                    <td class="py-3.5 px-3 text-right">
                       @if (activeShift) {
-                        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 animate-pulse">
-                          <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                          Στη Βάρδια
-                        </span>
+                        <div class="flex items-center justify-end gap-1.5">
+                          @if (activeShift.status === 'PAUSED') {
+                            <button
+                              (click)="authShiftService.resumeShiftById(activeShift)"
+                              class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl shadow-md transition flex items-center gap-1 cursor-pointer">
+                              <span>▶️</span>
+                              <span>Συνέχεια</span>
+                            </button>
+                          } @else {
+                            <button
+                              (click)="authShiftService.pauseShiftById(activeShift)"
+                              class="px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-xs font-bold rounded-xl shadow-md transition flex items-center gap-1 cursor-pointer">
+                              <span>⏸️</span>
+                              <span>Διάλειμμα</span>
+                            </button>
+                          }
+
+                          <button
+                            (click)="closeSingleStaffShift(emp)"
+                            class="px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white text-xs font-bold rounded-xl shadow-md transition flex items-center gap-1 cursor-pointer">
+                            <span>🔒</span>
+                            <span>Κλείσιμο</span>
+                          </button>
+                        </div>
                       } @else {
-                        <span class="inline-flex items-center px-2.5 py-1 rounded-full text-[10px] font-bold bg-slate-800 text-slate-500 border border-slate-700">
-                          Εκτός
-                        </span>
+                        <span class="text-slate-600 text-xs">-</span>
                       }
                     </td>
                     <td class="py-3.5 px-3 text-right">
@@ -515,62 +558,13 @@
 
   </div>
 
-  <!-- MODAL: CLOSE VAULT BLIND BALANCING & PRINT -->
+  <!-- REUSABLE VAULT CLOSURE MODAL -->
   @if (closingVault(); as vault) {
-    <div class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-      <div class="bg-slate-800 border border-slate-700 rounded-3xl p-6 w-full max-w-md shadow-2xl flex flex-col gap-4">
-        
-        <div class="flex justify-between items-center border-b border-slate-700 pb-3">
-          <h3 class="text-base sm:text-lg font-black text-white m-0 flex items-center gap-2">
-            <span>🔒</span>
-            <span>Κλείσιμο & Εκτύπωση Ταμείου</span>
-          </h3>
-          <button (click)="closingVault.set(null)" class="text-slate-400 hover:text-white text-xl cursor-pointer">✕</button>
-        </div>
-
-        <div class="bg-slate-900 border border-slate-700 rounded-2xl p-4 flex flex-col gap-2.5">
-          <div class="flex justify-between text-xs text-slate-300">
-            <span>Σερβιτόρος:</span>
-            <span class="font-bold text-white">{{ vault.waiterName }}</span>
-          </div>
-          <div class="flex justify-between text-xs text-slate-300">
-            <span>Αρχικό Ταμείο (Ρέστα):</span>
-            <span class="font-bold text-white font-mono">€{{ vault.startingFloat.toFixed(2) }}</span>
-          </div>
-          <div class="flex justify-between text-xs text-slate-300">
-            <span>Eισπράξεις Μετρητών:</span>
-            <span class="font-bold text-emerald-400 font-mono">€{{ vault.cashCollected.toFixed(2) }}</span>
-          </div>
-          <div class="flex justify-between text-xs text-slate-300">
-            <span>Εισπράξεις Καρτών (POS):</span>
-            <span class="font-bold text-sky-400 font-mono">€{{ vault.cardCollected.toFixed(2) }}</span>
-          </div>
-          <div class="flex justify-between text-sm font-black text-amber-400 pt-2 border-t border-slate-800">
-            <span>Αναμενόμενο Ποσό Μετρητών:</span>
-            <span class="font-mono">€{{ (vault.startingFloat + vault.cashCollected).toFixed(2) }}</span>
-          </div>
-        </div>
-
-        <div class="flex flex-col gap-1.5">
-          <label class="text-xs font-bold text-slate-300 uppercase">Καταμέτρηση Μετρητών Πορτοφολιού (€)</label>
-          <input type="number" step="0.5" [(ngModel)]="actualHandedCash"
-                 class="bg-slate-900 border-2 border-slate-700 rounded-2xl px-4 py-3 text-2xl font-black text-emerald-400 focus:outline-none focus:border-amber-400 font-mono" />
-        </div>
-
-        <div class="flex gap-2 pt-2 border-t border-slate-700">
-          <button (click)="closingVault.set(null)" 
-                  class="flex-1 py-3 rounded-xl bg-slate-700 hover:bg-slate-600 font-bold text-slate-200 text-xs cursor-pointer">
-            Ακύρωση
-          </button>
-          <button (click)="confirmVaultClose(vault)" 
-                  class="flex-1 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-bold text-white text-xs shadow-md cursor-pointer flex items-center justify-center gap-1.5">
-            <span>🖨️</span>
-            <span>Παράδοση & Εκτύπωση</span>
-          </button>
-        </div>
-
-      </div>
-    </div>
+    <app-vault-closure-modal
+      [vault]="vault"
+      (cancel)="closingVault.set(null)"
+      (completeShiftClose)="handleShiftClosure($event)">
+    </app-vault-closure-modal>
   }
 
 </div>

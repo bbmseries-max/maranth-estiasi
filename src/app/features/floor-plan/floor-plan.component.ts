@@ -2,6 +2,7 @@
 
 import { Component, inject, signal, computed, ChangeDetectionStrategy } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { AuthShiftService } from '../../core/services/auth-shift.service';
 import { VaultClosureModalComponent } from '../staff/components/vault-closure-modal/vault-closure-modal.component';
 import { FormsModule } from '@angular/forms';
 import { TenantContextService } from '../../core/services/tenant-context.service';
@@ -26,6 +27,9 @@ export class FloorPlanComponent {
   public fhmBridge = inject(FhmBridgeService);
   public showBridgeMenu = signal(false);
   public customBridgeInput = signal('');
+
+  public authShiftService = inject(AuthShiftService);
+  public shiftWarningDismissed = signal<boolean>(false);
 
   public closingVault = signal<WaiterVaultSession | null>(null);
   public selectedZone = signal<string>('ALL');
@@ -263,19 +267,38 @@ export class FloorPlanComponent {
     this.closingVault.set(vault);
   }
 
-  public handleShiftClosure(event: { vaultId: string; countedCash: number; discrepancy: number }): void {
+  public async handleShiftClosure(event: {
+    vaultId: string;
+    countedCash: number;
+    discrepancy: number;
+  }): Promise<void> {
     const currentVault = this.closingVault();
+    if (!currentVault) return;
 
-    if (currentVault) {
-      const updatedVault: WaiterVaultSession = {
-        ...currentVault,
-        status: 'CLOSED',
-        closedAt: new Date().toISOString(),
-        cashHandedOver: event.countedCash,
-        cashVariance: event.discrepancy
-      };
+    const expected = Number(((currentVault.startingFloat || 0) + (currentVault.cashCollected || 0)).toFixed(2));
 
-      this.posService.closeWaiterVaultSession(updatedVault);
+    const updatedVault: WaiterVaultSession = {
+      ...currentVault,
+      status: 'CLOSED',
+      closedAt: new Date().toISOString(),
+      expectedCash: expected,
+      cashHandedOver: event.countedCash,
+      cashVariance: event.discrepancy
+    };
+
+    await this.posService.closeWaiterVaultSession(updatedVault);
+
+    if (currentVault.waiterId) {
+      await this.authShiftService.clockOutEmployeeShift(
+        currentVault.waiterId,
+        `Κλείσιμο ταμείου/βάρδιας - Παραδόθηκαν: €${event.countedCash.toFixed(2)}`
+      );
+    }
+
+    const activeEmp = this.authShiftService.currentEmployee();
+    if (activeEmp && (activeEmp.id === currentVault.waiterId || activeEmp.name === currentVault.waiterName)) {
+      this.posService.logoutEmployee();
+      this.authShiftService.logoutEmployee();
     }
 
     this.closingVault.set(null);
@@ -326,5 +349,20 @@ export class FloorPlanComponent {
       const valB = String(b.tableNumber ?? b.number ?? '');
       return valA.localeCompare(valB, undefined, { numeric: true, sensitivity: 'base' });
     });
+  }
+
+  public openMyVaultClosure(): void {
+    const emp = this.authShiftService.currentEmployee() || this.posService.currentEmployee();
+    if (!emp) return;
+
+    const myVault = this.posService.activeVaultSessions().find(
+      v => v.status === 'OPEN' && (v.waiterId === emp.id || v.waiterName === emp.name)
+    );
+
+    if (myVault) {
+      this.openVaultClosure(myVault);
+    } else {
+      alert('Δεν βρέθηκε ανοιχτό ταμείο για τον τρέχοντα χρήστη.');
+    }
   }
 }

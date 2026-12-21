@@ -4,6 +4,7 @@ import { Component, inject, signal, computed, OnInit, OnDestroy, ChangeDetection
 import { CommonModule, DatePipe, CurrencyPipe } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
+import { VaultClosureModalComponent } from '../staff/components/vault-closure-modal/vault-closure-modal.component';
 import { AuthShiftService } from '../../core/services/auth-shift.service';
 import { RestaurantPosService } from '../../core/services/restaurant-pos.service';
 import { ThermalPrinterService } from '../../core/services/thermal-printer.service';
@@ -19,7 +20,7 @@ import {
   selector: 'app-shift-reports',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [CommonModule, FormsModule, RouterLink, DatePipe],
+  imports: [CommonModule, FormsModule, RouterLink, DatePipe, VaultClosureModalComponent],
   templateUrl: './shift-reports.component.html'
 })
 export class ShiftReportsComponent implements OnInit, OnDestroy {
@@ -28,9 +29,23 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
   private printerService = inject(ThermalPrinterService);
   private cdr = inject(ChangeDetectorRef);
 
+  public openVaultCount = computed(() =>
+    this.activeVaults().filter(v => v.status === 'OPEN').length
+  );
+
+  public canCloseDay = computed(() => this.openVaultCount() === 0);
+
+  public totalVarianceInWindow = computed(() =>
+    Number(
+      this.activeVaults()
+        .filter(v => v.status === 'CLOSED')
+        .reduce((sum, v) => sum + (v.cashVariance || 0), 0)
+        .toFixed(2)
+    )
+  );
+
   public activeTab = signal<'Z_REPORT' | 'VAULTS' | 'AUDIT'>('Z_REPORT');
   public closingVault = signal<WaiterVaultSession | null>(null);
-  public actualHandedCash: number = 0;
   public now = signal<number>(Date.now());
 
   public activeVaults = computed(() => this.posService.activeVaultSessions());
@@ -69,19 +84,21 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
   }
 
   public calculateShiftHours(activeShift: WorkShiftLog | undefined | null): number {
-    if (!activeShift || !activeShift.clockInTime) {
-      return 0;
-    }
+    if (!activeShift || !activeShift.clockInTime) return 0;
 
     const startMs = new Date(activeShift.clockInTime).getTime();
-    const endMs = activeShift.clockOutTime 
-      ? new Date(activeShift.clockOutTime).getTime() 
-      : Date.now();
+    const endMs = activeShift.clockOutTime
+      ? new Date(activeShift.clockOutTime).getTime()
+      : this.now();
 
-    const diffMs = endMs - startMs;
-    if (diffMs <= 0) return 0;
+    const totalMs = Math.max(0, endMs - startMs);
+    const breakMs = (activeShift.breaks || []).reduce((sum, b) => {
+      const bStart = new Date(b.startedAt).getTime();
+      const bEnd = b.endedAt ? new Date(b.endedAt).getTime() : this.now();
+      return sum + Math.max(0, bEnd - bStart);
+    }, 0);
 
-    return diffMs / (1000 * 60 * 60);
+    return Math.max(0, totalMs - breakMs) / (1000 * 60 * 60);
   }
 
   public promptEditStartingFloat(vault: WaiterVaultSession): void {
@@ -97,17 +114,21 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
 
   public openCloseVaultModal(vault: WaiterVaultSession): void {
     this.closingVault.set(vault);
-    this.actualHandedCash = Number((vault.startingFloat + vault.cashCollected).toFixed(2));
     this.cdr.markForCheck();
   }
 
-  public async confirmVaultClose(vault: WaiterVaultSession): Promise<void> {
-    const expected = Number((vault.startingFloat + vault.cashCollected).toFixed(2));
-    const count = Number(this.actualHandedCash) || 0;
-    const variance = Number((count - expected).toFixed(2));
+  public async handleShiftClosure(event: {
+    vaultId: string;
+    countedCash: number;
+    discrepancy: number;
+  }): Promise<void> {
+    const vault = this.closingVault();
+    if (!vault || vault.id !== event.vaultId) return;
+
+    const expected = Number(((vault.startingFloat || 0) + (vault.cashCollected || 0)).toFixed(2));
 
     try {
-      this.printVaultReceipt(vault, count);
+      this.printVaultReceipt(vault, event.countedCash);
     } catch (e) {
       console.warn('Printer offline:', e);
     }
@@ -116,22 +137,21 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
       ...vault,
       closedAt: new Date().toISOString(),
       expectedCash: expected,
-      cashHandedOver: count,
-      cashVariance: variance,
+      cashHandedOver: event.countedCash,
+      cashVariance: event.discrepancy,
       status: 'CLOSED'
     };
 
     await this.posService.closeWaiterVaultSession(closedVault);
 
-    // 2. 👈 Clock out the employee from active shifts
     if (vault.waiterId) {
       await this.authShiftService.clockOutEmployeeShift(
         vault.waiterId,
-        `Κλείσιμο ταμείου/βάρδιας - Παραδόθηκαν: €${count}`
+        `Κλείσιμο ταμείου/βάρδιας - Παραδόθηκαν: €${event.countedCash.toFixed(2)}`
       );
     }
 
-    // 3. If the currently logged-in user closed their own vault, log them out
+    // Log out only if the logged-in user closed their own vault
     const current = this.posService.currentEmployee();
     if (current && (current.id === vault.waiterId || current.name === vault.waiterName)) {
       this.posService.logoutEmployee();
@@ -143,7 +163,18 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
   }
 
   public closeBusinessDay(): void {
-    if (confirm('Είστε βέβαιοι για το Κλείσιμο Ημέρας; Θα δημιουργηθεί μόνιμο snapshot Z-Report.')) {
+    const openCount = this.openVaultCount();
+    if (openCount > 0) {
+      alert(`⚠️ Υπάρχουν ακόμη ${openCount} ανοιχτά ταμεία σερβιτόρων. Κλείστε τα πρώτα πριν το τελικό Z-Report.`);
+      return;
+    }
+
+    if (confirm(
+      `Αποδοχή & Κλείσιμο Ημέρας (Z-Report);\n\n` +
+      `• Μετρητά: €${this.totalCashInVaults().toFixed(2)}\n` +
+      `• Κάρτες: €${this.totalCardInVaults().toFixed(2)}\n` +
+      `• Διαφορά Ταμείων: €${this.totalVarianceInWindow().toFixed(2)}`
+    )) {
       const snapshot = this.posService.closeDayAndGenerateZReport();
       this.printSnapshotZReport(snapshot);
       this.cdr.markForCheck();
@@ -193,15 +224,18 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
     }
   }
 
-  public async flushAllShifts(): Promise<void> {
+public async flushAllShifts(): Promise<void> {
     try {
-      if (confirm('Θέλετε να κλείσουν όλες οι εκκρεμείς/παλιές βάρδιες;')) {
-        await this.authShiftService.closeAllActiveShifts();
-        alert('Όλες οι παλιές βάρδιες έκλεισαν επιτυχώς!');
+      if (confirm('Θέλετε να κλείσουν όλες οι εκκρεμείς/παλιές βάρδιες και τα ανοιχτά ταμεία;')) {
+        await Promise.all([
+          this.authShiftService.closeAllActiveShifts(),
+          this.posService.closeAllOpenVaults()
+        ]);
+        alert('Όλες οι παλιές βάρδιες και τα ανοιχτά ταμεία έκλεισαν επιτυχώς!');
         this.cdr.markForCheck();
       }
     } catch (err) {
-      console.error('Failed to flush shifts:', err);
+      console.error('Failed to flush shifts and vaults:', err);
     }
   }
 

@@ -59,9 +59,7 @@ import { WaiterVaultSession } from '../../../../core/modals/restaurant-pos.modal
         @if (countedCash() !== null && countedCash() !== undefined) {
           <div class="p-3 rounded-2xl flex justify-between items-center text-xs font-bold"
                [ngClass]="discrepancy() === 0 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : discrepancy() < 0 ? 'bg-red-500/20 text-red-300 border border-red-500/40' : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'">
-            <span>
-              {{ discrepancy() === 0 ? '✅ Ταμείο Ισοσκελισμένο' : discrepancy() < 0 ? '❌ Έλλειμμα Ταμείου:' : '⚠️ Πλεόνασμα Ταμείου:' }}
-            </span>
+           <span class="font-black text-sm">{{ discrepancy() > 0 ? '+' : '' }}€{{ discrepancy().toFixed(2) }}</span>
             <span class="font-black text-sm">€{{ discrepancy().toFixed(2) }}</span>
           </div>
         }
@@ -101,18 +99,22 @@ export class VaultClosureModalComponent {
   });
 
   public discrepancy = computed(() => {
-    const counted = this.countedCash();
-    if (counted === null || counted === undefined) return 0;
+    const raw = this.countedCash();
+    if (raw === null || raw === undefined || raw === ('' as any)) return 0;
+    const counted = Number(raw);
+    if (!Number.isFinite(counted)) return 0;
     return Number((counted - this.expectedCash()).toFixed(2));
   });
 
   public closeShift(): void {
-    const counted = this.countedCash();
-    if (counted === null || counted === undefined) return;
+    const raw = this.countedCash();
+    if (raw === null || raw === undefined || raw === ('' as any)) return;
+    const counted = Number(raw);
+    if (!Number.isFinite(counted) || counted < 0) return;
 
     this.completeShiftClose.emit({
       vaultId: this.vault().id,
-      countedCash: counted,
+      countedCash: Number(counted.toFixed(2)),
       discrepancy: this.discrepancy()
     });
   }

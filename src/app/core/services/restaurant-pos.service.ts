@@ -291,6 +291,9 @@ export class RestaurantPosService {
       this.initVaultsSync();
       this.initFinancialListeners();
 
+      // Seed the initial scope so the effect only reconnects when tenant/store actually changes
+      this.lastBoundScope = `${this.activeTenantId()}::${this.activeStoreId()}`;
+
       effect(() => {
         const tenantId = this.activeTenantId();
         const storeId = this.activeStoreId();
@@ -298,6 +301,17 @@ export class RestaurantPosService {
         if (this.db && tenantId && storeId && scopeKey !== this.lastBoundScope) {
           this.lastBoundScope = scopeKey;
           this.reconnectActiveStoreSync();
+        }
+      });
+      // Force-logout any WAITER if their active shift is closed remotely by a Manager
+      effect(() => {
+        const emp = this.currentEmployee();
+        const shift = this.activeWorkShift();
+        const isFloorStaff = (emp?.role || '').toUpperCase() === 'WAITER';
+
+        if (isFloorStaff && shift && (shift.status as string) === 'COMPLETED') {
+          console.warn(`[Shift] Active shift closed remotely for ${emp!.name}. Logging out.`);
+          this.logoutEmployee();
         }
       });
     } catch (e) {
@@ -432,22 +446,38 @@ export class RestaurantPosService {
       vaultList.sort((a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime());
       this.allVaultSessions.set(vaultList);
 
-      const activeOnly = vaultList.filter(v => v.status === 'OPEN');
+      const activeOnlyRaw = vaultList.filter(v => v.status === 'OPEN');
 
       const localPending = this.activeVaultSession();
-      if (localPending && localPending.status === 'OPEN' && !activeOnly.some(v => v.id === localPending.id)) {
-        activeOnly.unshift(localPending);
+      if (localPending && localPending.status === 'OPEN' && !activeOnlyRaw.some(v => v.id === localPending.id)) {
+        activeOnlyRaw.unshift(localPending);
+      }
+
+      // Deduplicate by waiterId so each employee can only ever have 1 active vault card
+      const seenWaiters = new Set<string>();
+      const activeOnly: WaiterVaultSession[] = [];
+      for (const v of activeOnlyRaw) {
+        if (seenWaiters.has(v.waiterId)) continue;
+        seenWaiters.add(v.waiterId);
+        activeOnly.push(v);
       }
 
       this.activeVaultSessions.set(activeOnly);
 
       const emp = this.currentEmployee();
       if (emp) {
+        const previousActiveVault = this.activeVaultSession();
         const myActiveVault = activeOnly.find(v => v.waiterId === emp.id);
         this.activeVaultSession.set(myActiveVault || null);
 
+        // Only force-logout if the waiter previously HAD an active vault that was just closed
         const isFloorStaff = (emp.role || '').toUpperCase() === 'WAITER';
-        if (isFloorStaff && !myActiveVault && !this.isInitialVaultsSync) {
+        const hadOpenVaultClosed =
+          !myActiveVault &&
+          vaultList.some(v => v.waiterId === emp.id && v.status === 'CLOSED') &&
+          previousActiveVault?.waiterId === emp.id;
+
+        if (isFloorStaff && hadOpenVaultClosed && !this.isInitialVaultsSync) {
           console.warn(`[Vault] Active vault closed for ${emp.name}. Terminating session.`);
           this.logoutEmployee();
         }
@@ -517,7 +547,7 @@ export class RestaurantPosService {
       }
     }
 
-    this.openWaiterVault(customFloat, emp);
+    await this.openWaiterVault(customFloat, emp);
   }
 
   public logoutEmployee(): void {
@@ -575,6 +605,7 @@ export class RestaurantPosService {
 
   // Vault Helpers
   public openWaiterVault(startingFloat: number = 0, targetEmp?: Employee | null): void {
+    console.trace('[Vault Debug] openWaiterVault called for:', targetEmp?.name || this.currentEmployee()?.name);
     const emp = targetEmp || this.currentEmployee();
     if (!emp) return;
 
@@ -651,6 +682,44 @@ export class RestaurantPosService {
       const vWaiterName = String(v.waiterName || '').toLowerCase();
       return vWaiterId === target || vWaiterName === target || vWaiterId.includes(target);
     });
+  }
+
+  public async closeAllOpenVaults(): Promise<void> {
+    const nowStr = new Date().toISOString();
+    const { tenantId, storeId } = this.getActiveTenantAndStore();
+
+    // Update local signals immediately
+    this.activeVaultSessions.set([]);
+    this.activeVaultSession.set(null);
+    this.allVaultSessions.update(list =>
+      list.map(v =>
+        v.status === 'OPEN'
+          ? { ...v, status: 'CLOSED', closedAt: nowStr, notes: 'Admin flush' }
+          : v
+      )
+    );
+
+    if (!this.db) return;
+
+    try {
+      const q = query(
+        collection(this.db, 'vaults'),
+        where('tenantId', '==', tenantId),
+        where('storeId', '==', storeId),
+        where('status', '==', 'OPEN')
+      );
+      const snap = await getDocs(q);
+      for (const docSnap of snap.docs) {
+        await setDoc(
+          doc(this.db, 'vaults', docSnap.id),
+          { status: 'CLOSED', closedAt: nowStr, notes: 'Admin flush' },
+          { merge: true }
+        );
+      }
+      this.logAudit('VAULTS_FLUSHED', `Μαζικό κλείσιμο ${snap.size} ανοιχτών ταμείων (Admin flush)`);
+    } catch (err) {
+      console.error('Error flushing open vaults in Firestore:', err);
+    }
   }
 
   public async closeWaiterVaultSession(closedSession: WaiterVaultSession): Promise<void> {
@@ -955,11 +1024,11 @@ export class RestaurantPosService {
   }
 
   // Helper: Resolves the active vault for checkout (Personal -> Store Register -> Auto-Open)
-  private resolveTargetVaultForCheckout(
+  private async resolveTargetVaultForCheckout(
     currentEmp: Employee,
     targetWaiterVaultId?: string
-  ): WaiterVaultSession {
-    const activeVaults = this.activeVaultSessions().filter(v => v.status === 'OPEN');
+  ): Promise<WaiterVaultSession> {
+    const activeVaults = await this.activeVaultSessions().filter(v => v.status === 'OPEN');
 
     if (targetWaiterVaultId) {
       const explicit = activeVaults.find(v => v.id === targetWaiterVaultId);
@@ -975,7 +1044,7 @@ export class RestaurantPosService {
       return activeVaults[0];
     }
 
-    this.openWaiterVault(0, currentEmp);
+    await this.openWaiterVault(0, currentEmp);
     return this.activeVaultSession()!;
   }
 
@@ -1025,8 +1094,7 @@ export class RestaurantPosService {
       throw new Error('NO_ACTIVE_EMPLOYEE');
     }
 
-    const targetVault = this.resolveTargetVaultForCheckout(currentEmp);
-
+    const targetVault = await this.resolveTargetVaultForCheckout(currentEmp);
     return this.tableOrderService.settlePartialItems(
       tableId,
       itemIdsToSettle,
@@ -1071,7 +1139,7 @@ export class RestaurantPosService {
     }
 
     const remainingTotal = Number(Math.max(0, currentTotal - settledAmount).toFixed(2));
-    const targetVault = this.resolveTargetVaultForCheckout(currentEmp);
+    const targetVault = await this.resolveTargetVaultForCheckout(currentEmp);
     const { tenantId, storeId } = this.getActiveTenantAndStore();
     const nowIso = new Date().toISOString();
 
@@ -1166,7 +1234,7 @@ export class RestaurantPosService {
       }
     }
 
-    const targetVault = this.resolveTargetVaultForCheckout(currentEmp, targetWaiterVaultId);
+    const targetVault = await this.resolveTargetVaultForCheckout(currentEmp, targetWaiterVaultId);
 
     if (activeOrder && activeOrder.items) {
       activeOrder.items.forEach(orderItem => {
@@ -1307,6 +1375,9 @@ export class RestaurantPosService {
       `Έκδοση Z-Report. Τζίρος: €${snapshot.totalGrossRevenue.toFixed(2)} (11.1 ΑΛΠ: €${snapshot.alp11_1Total?.toFixed(2)} | 11.2 ΑΠΥ: €${snapshot.apy11_2Total?.toFixed(2)})`
     );
 
+    // Close all remaining WORKING and PAUSED shifts when the Manager finalizes the Z-Report
+    void this.authShiftService.closeAllActiveShifts();
+
     return snapshot;
   }
 
@@ -1379,20 +1450,6 @@ export class RestaurantPosService {
     if (this.db) {
       setDoc(doc(this.db, 'auditLogs', newLog.id), cleanUndefined(newLog)).catch(() => {});
     }
-  }
-
-  private isExs2Enabled(): boolean {
-    const sync = this.fiscalSync as any;
-    if (typeof sync?.fiscalMode === 'function') {
-      return sync.fiscalMode() === 'FISCAL_EXS2';
-    }
-    if (sync?.config?.fiscalMode) {
-      return sync.config.fiscalMode === 'FISCAL_EXS2';
-    }
-    return (
-      typeof window !== 'undefined' &&
-      window.localStorage.getItem('maranth_estiasi_fiscal_mode') === 'FISCAL_EXS2'
-    );
   }
 
   private mapEstiasiVatCode(ratePercent: number): number {

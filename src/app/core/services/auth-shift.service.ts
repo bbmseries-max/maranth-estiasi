@@ -43,6 +43,7 @@ export class AuthShiftService {
   private empSyncUnsub: Unsubscribe | null = null;
   private shiftSyncUnsub: Unsubscribe | null = null;
   private tenantSubUnsub: Unsubscribe | null = null;
+  public shiftWarningHours = signal<number>(0.1);
 
   // --- STATE SIGNALS ---
   public employees = signal<Employee[]>([]);
@@ -90,7 +91,7 @@ export class AuthShiftService {
     );
 
     for (const shift of sorted) {
-      if (shift.status === 'WORKING') {
+      if (shift.status === 'WORKING' || shift.status === 'PAUSED') {
         if (seenWorkingEmp.has(shift.employeeId)) continue;
         seenWorkingEmp.add(shift.employeeId);
       }
@@ -104,6 +105,27 @@ export class AuthShiftService {
     this.restoreSession();
   }
 
+  public activeShiftWorkedHours = computed(() => {
+  const shift = this.activeWorkShift();
+  if (!shift?.clockInTime) return 0;
+
+  const startMs = new Date(shift.clockInTime).getTime();
+  const totalMs = Math.max(0, Date.now() - startMs);
+  const breakMs = (shift.breaks || []).reduce((sum, b) => {
+    const bStart = new Date(b.startedAt).getTime();
+    const bEnd = b.endedAt ? new Date(b.endedAt).getTime() : Date.now();
+    return sum + Math.max(0, bEnd - bStart);
+  }, 0);
+
+  return Math.max(0, totalMs - breakMs) / (1000 * 60 * 60);
+});
+
+public isApproachingShiftLimit = computed(() => {
+  const hours = this.activeShiftWorkedHours();
+  const limit = this.shiftWarningHours();
+  return limit > 0 && hours >= limit;
+});
+
   private restoreSession(): void {
     const emp = this.loadStoredEmployee();
     if (emp) {
@@ -112,6 +134,65 @@ export class AuthShiftService {
         return;
       }
       this.currentEmployee.set(emp);
+    }
+  }
+
+  public async pauseShiftById(shift: WorkShiftLog, reason: string = 'Διάλειμμα (Manager)'): Promise<void> {
+    if (!shift || shift.status !== 'WORKING') return;
+
+    const nowIso = new Date().toISOString();
+    const updatedBreaks = [
+      ...(shift.breaks || []),
+      { startedAt: nowIso, reason }
+    ];
+
+    const updatedShift: WorkShiftLog = {
+      ...shift,
+      status: 'PAUSED',
+      breaks: updatedBreaks
+    };
+
+    if (this.db) {
+      await setDoc(
+        doc(this.db, 'shifts', shift.id),
+        { status: 'PAUSED', breaks: updatedBreaks },
+        { merge: true }
+      );
+    }
+
+    this.workShifts.update(list => list.map(s => (s.id === shift.id ? updatedShift : s)));
+
+    if (this.activeWorkShift()?.id === shift.id) {
+      this.activeWorkShift.set(updatedShift);
+    }
+  }
+
+  public async resumeShiftById(shift: WorkShiftLog): Promise<void> {
+    if (!shift || shift.status !== 'PAUSED') return;
+
+    const nowIso = new Date().toISOString();
+    const updatedBreaks = (shift.breaks || []).map((b, idx, arr) =>
+      idx === arr.length - 1 && !b.endedAt ? { ...b, endedAt: nowIso } : b
+    );
+
+    const resumedShift: WorkShiftLog = {
+      ...shift,
+      status: 'WORKING',
+      breaks: updatedBreaks
+    };
+
+    if (this.db) {
+      await setDoc(
+        doc(this.db, 'shifts', shift.id),
+        { status: 'WORKING', breaks: updatedBreaks },
+        { merge: true }
+      );
+    }
+
+    this.workShifts.update(list => list.map(s => (s.id === shift.id ? resumedShift : s)));
+
+    if (this.activeWorkShift()?.id === shift.id) {
+      this.activeWorkShift.set(resumedShift);
     }
   }
 
@@ -232,11 +313,18 @@ export class AuthShiftService {
           shiftList.push({ ...(docSnap.data() as WorkShiftLog), id: docSnap.id });
         });
         this.workShifts.set(shiftList);
-
         const localEmp = this.currentEmployee();
         if (localEmp) {
-          const myShift = shiftList.find(s => s.status === 'WORKING' && s.employeeId === localEmp.id);
+          const prevShift = this.activeWorkShift();
+          const myShift = shiftList.find(
+            s => (s.status === 'WORKING' || s.status === 'PAUSED') && s.employeeId === localEmp.id
+          );
           this.activeWorkShift.set(myShift || null);
+          const isFloorStaff = (localEmp.role || '').toUpperCase() === 'WAITER';
+          if (isFloorStaff && prevShift && !myShift) {
+            console.warn(`[Shift] Active shift for ${localEmp.name} was closed remotely. Logging out.`);
+            this.logoutEmployee();
+          }
         }
       },
       (err) => {
@@ -278,15 +366,70 @@ export class AuthShiftService {
     const matchedEmp = this.employees().find(e => e.pin === cleanPin || e.pinCode === cleanPin);
 
     if (matchedEmp) {
-      this.setLoggedInEmployee(matchedEmp);
+      await this.setLoggedInEmployee(matchedEmp);
       return matchedEmp;
     }
     return null;
   }
 
+  public async pauseEmployeeShift(reason: string = 'Διάλειμμα'): Promise<void> {
+    const current = this.activeWorkShift();
+    if (!current || current.status !== 'WORKING') return;
+
+    const nowIso = new Date().toISOString();
+    const updatedBreaks = [
+      ...(current.breaks || []),
+      { startedAt: nowIso, reason }
+    ];
+
+    const updatedShift: WorkShiftLog = {
+      ...current,
+      status: 'PAUSED',
+      breaks: updatedBreaks
+    };
+
+    if (this.db) {
+      await setDoc(
+        doc(this.db, 'shifts', current.id),
+        { status: 'PAUSED', breaks: updatedBreaks },
+        { merge: true }
+      );
+    }
+
+    this.workShifts.update(list => list.map(s => (s.id === current.id ? updatedShift : s)));
+    this.activeWorkShift.set(null);
+    this.logoutEmployee();
+  }
+
+  public async resumeEmployeeShift(shift: WorkShiftLog): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const updatedBreaks = (shift.breaks || []).map((b, idx, arr) =>
+      idx === arr.length - 1 && !b.endedAt ? { ...b, endedAt: nowIso } : b
+    );
+
+    const resumedShift: WorkShiftLog = {
+      ...shift,
+      status: 'WORKING',
+      breaks: updatedBreaks
+    };
+
+    if (this.db) {
+      await setDoc(
+        doc(this.db, 'shifts', shift.id),
+        { status: 'WORKING', breaks: updatedBreaks },
+        { merge: true }
+      );
+    }
+
+    this.activeWorkShift.set(resumedShift);
+    this.workShifts.update(list => {
+      const exists = list.some(s => s.id === resumedShift.id);
+      return exists ? list.map(s => (s.id === resumedShift.id ? resumedShift : s)) : [resumedShift, ...list];
+    });
+  }
+
   public async setLoggedInEmployee(emp: Employee): Promise<void> {
     const activeTenant = this.tenantContext.currentTenantId();
-
     const scopedEmp: Employee = {
       ...emp,
       tenantId: activeTenant,
@@ -297,29 +440,36 @@ export class AuthShiftService {
     localStorage.setItem('current_employee', JSON.stringify(scopedEmp));
     localStorage.setItem('maranth_pos_employee', JSON.stringify(scopedEmp));
 
-    // 1. Check in-memory first
-    const existingLocal = this.getEmployeeActiveShift(scopedEmp.id);
+    // 1. Check in-memory first (WORKING or PAUSED)
+    const existingLocal = this.workShifts().find(
+      s => s.employeeId === scopedEmp.id && (s.status === 'WORKING' || s.status === 'PAUSED')
+    );
+
     if (existingLocal) {
-      this.activeWorkShift.set(existingLocal);
+      if (existingLocal.status === 'PAUSED') {
+        await this.resumeEmployeeShift(existingLocal);
+      } else {
+        this.activeWorkShift.set(existingLocal);
+      }
       return;
     }
 
-    // 2. Query Firestore directly before creating a shift (prevents duplicates on refresh/re-login)
+    // 2. Query Firestore for any WORKING or PAUSED shift for this employee
     if (this.db) {
       try {
         const q = query(
           collection(this.db, 'shifts'),
           where('tenantId', '==', activeTenant),
           where('employeeId', '==', scopedEmp.id),
-          where('status', '==', 'WORKING')
+          where('status', 'in', ['WORKING', 'PAUSED'])
         );
         const snap = await getDocs(q);
         if (!snap.empty) {
           const activeShifts = snap.docs.map(d => ({ ...(d.data() as WorkShiftLog), id: d.id }));
-          // Keep the newest shift and auto-close any accidental duplicates
           activeShifts.sort((a, b) => new Date(b.clockInTime).getTime() - new Date(a.clockInTime).getTime());
           const primaryShift = activeShifts[0];
 
+          // Auto-close any accidental duplicates
           for (let i = 1; i < activeShifts.length; i++) {
             await setDoc(
               doc(this.db, 'shifts', activeShifts[i].id),
@@ -328,11 +478,15 @@ export class AuthShiftService {
             ).catch(() => {});
           }
 
-          this.activeWorkShift.set(primaryShift);
-          this.workShifts.update(list => {
-            const filtered = list.filter(s => !activeShifts.some(dup => dup.id === s.id));
-            return [primaryShift, ...filtered];
-          });
+          if (primaryShift.status === 'PAUSED') {
+            await this.resumeEmployeeShift(primaryShift);
+          } else {
+            this.activeWorkShift.set(primaryShift);
+            this.workShifts.update(list => {
+              const filtered = list.filter(s => !activeShifts.some(dup => dup.id === s.id));
+              return [primaryShift, ...filtered];
+            });
+          }
           return;
         }
       } catch (err) {
@@ -340,7 +494,7 @@ export class AuthShiftService {
       }
     }
 
-    // 3. Only clock in if genuinely no WORKING shift exists
+    // 3. Only clock in if genuinely no WORKING/PAUSED shift exists
     await this.clockInShift(`Σύνδεση χρήστη (${scopedEmp.name})`, scopedEmp);
   }
 
@@ -355,7 +509,9 @@ export class AuthShiftService {
 
   public getEmployeeActiveShift(empId: string): WorkShiftLog | undefined {
     if (!empId) return undefined;
-    return this.workShifts().find(s => s.status === 'WORKING' && s.employeeId === empId);
+    return this.workShifts().find(
+      s => (s.status === 'WORKING' || s.status === 'PAUSED') && s.employeeId === empId
+    );
   }
 
   // --- SHIFT LOGGING METHODS ---
@@ -398,7 +554,7 @@ export class AuthShiftService {
 
     const activeShift = this.workShifts().find(
       s =>
-        s.status === 'WORKING' &&
+        (s.status === 'WORKING' || s.status === 'PAUSED') &&
         (s.employeeId.toLowerCase() === targetKey ||
           (s.employeeName && s.employeeName.toLowerCase() === targetKey) ||
           s.id.toLowerCase() === targetKey)
@@ -429,8 +585,9 @@ export class AuthShiftService {
 
   public async closeAllActiveShifts(): Promise<void> {
     const nowStr = new Date().toISOString();
-    const openShifts = this.workShifts().filter(s => s.status === 'WORKING');
-
+    const openShifts = this.workShifts().filter(
+      s => s.status === 'WORKING' || s.status === 'PAUSED'
+    );
     this.workShifts.update(list =>
       list.map(s => ({
         ...s,
