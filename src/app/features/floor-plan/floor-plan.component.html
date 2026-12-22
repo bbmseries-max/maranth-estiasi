@@ -365,12 +365,11 @@
   }
 
   <!-- SHIFT / VAULT CLOSURE MODAL -->
-  @if (closingVault(); as vault) {
-    <app-vault-closure-modal
-      [vault]="vault"
-      (cancel)="closingVault.set(null)"
-      (completeShiftClose)="handleShiftClosure($event)">
-    </app-vault-closure-modal>
-  }
-
+  @if (liveClosingVault(); as vault) {
+  <app-vault-closure-modal
+    [vault]="vault"
+    (cancel)="closingVault.set(null)"
+    (completeShiftClose)="handleShiftClosure($event)">
+  </app-vault-closure-modal>
+}
 </div>

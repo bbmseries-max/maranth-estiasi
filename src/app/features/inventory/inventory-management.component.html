@@ -367,11 +367,12 @@
                 <span class="text-xs text-slate-400">Προσθήκη υπαλλήλων, ορισμός PINs, βιομετρική ταυτοποίηση (Fingerprint) & ρόλων</span>
               </div>
 
-              <button (click)="showNewStaffModal.set(true)"
-                      class="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs shadow-md transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer">
-                <span>➕</span>
-                <span>Νέος Υπάλληλος / Manager</span>
-              </button>
+              <!-- 1. Header button (resets edit mode) -->
+<button (click)="openNewStaffModal()"
+        class="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs shadow-md transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer">
+  <span>➕</span>
+  <span>Νέος Υπάλληλος / Manager</span>
+</button>
             </div>
 
             <div class="overflow-x-auto">
@@ -388,61 +389,84 @@
                   </tr>
                 </thead>
                 <tbody>
-                  @for (emp of posService.employees(); track emp.id) {
-                    <tr class="border-b border-slate-800/60 hover:bg-slate-800/40 transition-colors">
-                      <td class="py-3 px-3 font-bold text-white flex items-center gap-2">
-                        <span class="w-7 h-7 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center font-black text-[10px]">
-                          {{ emp.name.charAt(0) }}
-                        </span>
-                        <span>{{ emp.name }}</span>
-                      </td>
-                      <td class="py-3 px-3">
-                        <span class="px-2 py-0.5 rounded-full text-[10px] font-black uppercase border"
-                              [ngClass]="{
-                                'bg-purple-500/20 text-purple-400 border-purple-500/40': emp.role === 'MANAGER' || emp.role === 'ADMIN',
-                                'bg-amber-500/20 text-amber-400 border-amber-500/40': emp.role === 'WAITER',
-                                'bg-sky-500/20 text-sky-400 border-sky-500/40': emp.role === 'BARISTA',
-                                'bg-emerald-500/20 text-emerald-400 border-emerald-500/40': emp.role === 'KITCHEN'
-                              }">
-                          {{ getRoleLabel(emp.role) }}
-                        </span>
-                      </td>
-                      <td class="py-3 px-3 font-mono font-bold text-amber-400 text-sm tracking-widest">
-                        •••• ({{ emp.pinCode || emp.pin }})
-                      </td>
-                      <td class="py-3 px-3">
-                        <button type="button"
-                                (click)="onRegisterFingerprint(emp)"
-                                [disabled]="isRegisteringBiometrics()"
-                                class="px-2.5 py-1 rounded-xl font-bold text-[10px] border transition-all active:scale-95 cursor-pointer flex items-center gap-1"
-                                [ngClass]="emp.biometricPublicKey ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/30' : 'bg-amber-500/20 text-amber-400 border-amber-500/40 hover:bg-amber-500/30'">
-                          <span>👆</span>
-                          <span>{{ emp.biometricPublicKey ? 'Ενημέρωση Αποτυπώματος' : '➕ Καταχώρηση' }}</span>
-                        </button>
-                      </td>
-                      <td class="py-3 px-3 text-emerald-400 font-bold">€{{ (emp.hourlyRate || 0).toFixed(2) }}</td>
-                      <td class="py-3 px-3">
-                        <span class="px-2 py-0.5 rounded-full text-[10px] font-black border"
-                              [ngClass]="(emp.isActive ?? emp.active ?? true) ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40' : 'bg-red-500/20 text-red-400 border-red-500/40'">
-                          {{ (emp.isActive ?? emp.active ?? true) ? '🟢 Ενεργός' : '🔴 Ανενεργός' }}
-                        </span>
-                      </td>
-                      <td class="py-3 px-3 text-right">
-                        @if (emp.isActive ?? emp.active ?? true) {
-                          <button (click)="toggleEmployeeStatus(emp.id, false)"
-                                  class="px-2.5 py-1 rounded-lg bg-red-600/20 hover:bg-red-600/40 text-red-400 border border-red-500/40 text-[10px] font-bold transition-all active:scale-95 cursor-pointer">
-                            🚫 Αποδέσμευση
-                          </button>
-                        } @else {
-                          <button (click)="toggleEmployeeStatus(emp.id, true)"
-                                  class="px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-400 border border-emerald-500/40 text-[10px] font-bold transition-all active:scale-95 cursor-pointer">
-                            🟢 Επαναφορά
-                          </button>
-                        }
-                      </td>
-                    </tr>
-                  }
-                </tbody>
+  @for (emp of posService.employees(); track emp.id) {
+    <tr class="border-b border-slate-800/60 hover:bg-slate-800/40 transition-colors">
+      <!-- 1. Ονοματεπώνυμο -->
+      <td class="py-3 px-3 font-bold text-white flex items-center gap-2">
+        <span class="w-7 h-7 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center font-black text-[10px]">
+          {{ emp.name.charAt(0) }}
+        </span>
+        <span>{{ emp.name }}</span>
+      </td>
+
+      <!-- 2. Ρόλος -->
+      <td class="py-3 px-3">
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-black uppercase border"
+              [ngClass]="{
+                'bg-purple-500/20 text-purple-400 border-purple-500/40': emp.role === 'MANAGER' || emp.role === 'ADMIN',
+                'bg-amber-500/20 text-amber-400 border-amber-500/40': emp.role === 'WAITER',
+                'bg-sky-500/20 text-sky-400 border-sky-500/40': emp.role === 'BARISTA',
+                'bg-emerald-500/20 text-emerald-400 border-emerald-500/40': emp.role === 'KITCHEN'
+              }">
+          {{ getRoleLabel(emp.role) }}
+        </span>
+      </td>
+
+      <!-- 3. PIN Εισόδου -->
+      <td class="py-3 px-3 font-mono font-bold text-amber-400 text-sm tracking-widest">
+        •••• ({{ emp.pinCode || emp.pin }})
+      </td>
+
+      <!-- 4. Βιομετρικό (Fingerprint) -->
+      <td class="py-3 px-3">
+        <button type="button"
+                (click)="onRegisterFingerprint(emp)"
+                [disabled]="isRegisteringBiometrics()"
+                class="px-2.5 py-1 rounded-xl font-bold text-[10px] border transition-all active:scale-95 cursor-pointer flex items-center gap-1"
+                [ngClass]="emp.biometricPublicKey ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/30' : 'bg-amber-500/20 text-amber-400 border-amber-500/40 hover:bg-amber-500/30'">
+          <span>👆</span>
+          <span>{{ emp.biometricPublicKey ? 'Ενημέρωση Αποτυπώματος' : '➕ Καταχώρηση' }}</span>
+        </button>
+      </td>
+
+      <!-- 5. Ωρομίσθιο (€/h) -->
+      <td class="py-3 px-3 text-emerald-400 font-bold">
+        €{{ (emp.hourlyRate || 0).toFixed(2) }}
+      </td>
+
+      <!-- 6. Κατάσταση -->
+      <td class="py-3 px-3">
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-black border"
+              [ngClass]="(emp.isActive ?? emp.active ?? true) ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40' : 'bg-red-500/20 text-red-400 border-red-500/40'">
+          {{ (emp.isActive ?? emp.active ?? true) ? '🟢 Ενεργός' : '🔴 Ανενεργός' }}
+        </span>
+      </td>
+
+      <!-- 7. Ενέργεια -->
+      <td class="py-3 px-3 text-right">
+        <div class="inline-flex items-center justify-end gap-1.5">
+          <button type="button"
+                  (click)="openEditStaffModal(emp)"
+                  class="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-400 border border-amber-500/40 text-[10px] font-bold transition-all active:scale-95 cursor-pointer">
+            ✏️ Επεξεργασία / PIN
+          </button>
+
+          @if (emp.isActive ?? emp.active ?? true) {
+            <button (click)="toggleEmployeeStatus(emp.id, false)"
+                    class="px-2.5 py-1 rounded-lg bg-red-600/20 hover:bg-red-600/40 text-red-400 border border-red-500/40 text-[10px] font-bold transition-all active:scale-95 cursor-pointer">
+              🚫 Αποδέσμευση
+            </button>
+          } @else {
+            <button (click)="toggleEmployeeStatus(emp.id, true)"
+                    class="px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-400 border border-emerald-500/40 text-[10px] font-bold transition-all active:scale-95 cursor-pointer">
+              🟢 Επαναφορά
+            </button>
+          }
+        </div>
+      </td>
+    </tr>
+  }
+</tbody>
               </table>
             </div>
           </div>
@@ -812,61 +836,67 @@
 }
 
       <!-- MODAL 4: ADD OR EDIT TABLE -->
-      @if (showTableModal()) {
-        <div class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div class="bg-slate-800 border border-slate-700 rounded-3xl p-6 w-full max-w-md shadow-2xl flex flex-col gap-4">
-            <div class="flex justify-between items-center border-b border-slate-700 pb-3">
-              <h3 class="text-lg font-black text-white m-0">
-                {{ editingTableId() ? '✏️ Επεξεργασία Τραπεζιού' : '🪑 Νέο Τραπέζι' }}
-              </h3>
-              <button (click)="showTableModal.set(false)" class="text-slate-400 hover:text-white text-xl cursor-pointer">✕</button>
-            </div>
+@if (showTableModal()) {
+  <div class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div class="bg-slate-800 border border-slate-700 rounded-3xl p-6 w-full max-w-md shadow-2xl flex flex-col gap-4">
+      <div class="flex justify-between items-center border-b border-slate-700 pb-3">
+        <h3 class="text-lg font-black text-white m-0">
+          {{ editingTableId() ? '✏️ Επεξεργασία Τραπεζιού' : '🪑 Νέο Τραπέζι' }}
+        </h3>
+        <button (click)="showTableModal.set(false)" class="text-slate-400 hover:text-white text-xl cursor-pointer">✕</button>
+      </div>
 
-            <div class="flex flex-col gap-3">
-              <div class="grid grid-cols-2 gap-3">
-                <div class="flex flex-col gap-1">
-                  <label class="text-[11px] font-bold text-slate-400 uppercase">Αριθμός Τραπεζιού</label>
-                  <input type="text" [(ngModel)]="tableNumberInput" placeholder="π.χ. 7"
-                         class="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-amber-400 focus:outline-none focus:border-amber-400" />
-                </div>
+      <div class="flex flex-col gap-3">
+        <div class="grid grid-cols-2 gap-3">
+          <div class="flex flex-col gap-1">
+            <label class="text-[11px] font-bold text-slate-400 uppercase">Αριθμός Τραπεζιού</label>
+            <input type="text" [(ngModel)]="tableNumberInput" placeholder="π.χ. 7"
+                   class="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-amber-400 focus:outline-none focus:border-amber-400" />
+          </div>
 
-                <div class="flex flex-col gap-1">
-                  <label class="text-[11px] font-bold text-slate-400 uppercase">Χωρητικότητα (Άτομα)</label>
-                  <input type="number" [(ngModel)]="tableSeatsInput" placeholder="4"
-                         class="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-bold focus:outline-none focus:border-amber-400" />
-                </div>
-              </div>
-
-              <div class="flex flex-col gap-1">
-                <label class="text-[11px] font-bold text-slate-400 uppercase">Ζώνη / Τομέας</label>
-                <select [(ngModel)]="tableZoneInput" class="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400">
-                  <option value="Σάλα">🏠 Σάλα (INDOOR)</option>
-                  <option value="Αυλή">🌿 Αυλή (OUTDOOR)</option>
-                  <option value="Bar">☕ Bar</option>
-                  <option value="VIP">⭐ VIP / Lounge</option>
-                </select>
-              </div>
-
-              @if (tableErrorMessage()) {
-                <div class="p-2.5 rounded-xl bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-bold text-center">
-                  {{ tableErrorMessage() }}
-                </div>
-              }
-            </div>
-
-            <div class="flex gap-2 pt-2 border-t border-slate-700">
-              <button (click)="showTableModal.set(false)" class="flex-1 py-3 rounded-xl bg-slate-700 hover:bg-slate-600 font-bold text-slate-200 text-xs cursor-pointer">
-                Ακύρωση
-              </button>
-             <button (click)="saveTableDetails()" 
-        [disabled]="!tableNumberInput || !tableNumberInput.trim()" 
-        class="flex-1 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 font-bold text-white text-xs shadow-md cursor-pointer">
-  ✓ Αποθήκευση
-</button>
-            </div>
+          <div class="flex flex-col gap-1">
+            <label class="text-[11px] font-bold text-slate-400 uppercase">Χωρητικότητα (Άτομα)</label>
+            <input type="number" [(ngModel)]="tableSeatsInput" placeholder="4"
+                   class="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-bold focus:outline-none focus:border-amber-400" />
           </div>
         </div>
-      }
+
+        <div class="flex flex-col gap-1">
+          <label class="text-[11px] font-bold text-slate-400 uppercase">Όνομα / Ετικέτα (Προαιρετικό)</label>
+          <input type="text" [(ngModel)]="tableNameInput" placeholder="π.χ. Παράθυρο, VIP 1, Μπαρ"
+                 class="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-white focus:outline-none focus:border-amber-400" />
+        </div>
+
+        <div class="flex flex-col gap-1">
+          <label class="text-[11px] font-bold text-slate-400 uppercase">Ζώνη / Τομέας</label>
+          <select [(ngModel)]="tableZoneInput" class="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400">
+            <option value="Σάλα">🏠 Σάλα (INDOOR)</option>
+            <option value="Αυλή">🌿 Αυλή (OUTDOOR)</option>
+            <option value="Bar">☕ Bar</option>
+            <option value="VIP">⭐ VIP / Lounge</option>
+          </select>
+        </div>
+
+        @if (tableErrorMessage()) {
+          <div class="p-2.5 rounded-xl bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-bold text-center">
+            {{ tableErrorMessage() }}
+          </div>
+        }
+      </div>
+
+      <div class="flex gap-2 pt-2 border-t border-slate-700">
+        <button (click)="showTableModal.set(false)" class="flex-1 py-3 rounded-xl bg-slate-700 hover:bg-slate-600 font-bold text-slate-200 text-xs cursor-pointer">
+          Ακύρωση
+        </button>
+        <button (click)="saveTableDetails()" 
+                [disabled]="!(tableNumberInput?.trim() || tableNameInput?.trim())" 
+                class="flex-1 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 font-bold text-white text-xs shadow-md cursor-pointer">
+          ✓ Αποθήκευση
+        </button>
+      </div>
+    </div>
+  </div>
+}
 
       <!-- MODAL 5: ADD STAFF -->
       @if (showNewStaffModal()) {
@@ -874,7 +904,9 @@
           <div class="bg-slate-800 border border-slate-700 rounded-3xl p-6 w-full max-w-md shadow-2xl flex flex-col gap-4">
             
             <div class="flex justify-between items-center border-b border-slate-700 pb-3">
-              <h3 class="text-lg font-black text-white m-0">👤 Νέος Υπάλληλος / Manager</h3>
+              <h3 class="text-lg font-black text-white m-0">
+  {{ editingStaffId() ? '✏️ Επεξεργασία Υπαλλήλου / PIN' : '👤 Νέος Υπάλληλος / Manager' }}
+</h3>
               <button (click)="showNewStaffModal.set(false)" class="text-slate-400 hover:text-white text-xl cursor-pointer">✕</button>
             </div>
 
@@ -932,6 +964,8 @@
           </div>
         </div>
       }
+
+      
 
       <!-- MODAL 6: ADD / EDIT RAW MATERIAL -->
       @if (showRawMaterialModal()) {

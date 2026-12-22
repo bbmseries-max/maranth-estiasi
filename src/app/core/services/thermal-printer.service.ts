@@ -37,7 +37,7 @@ export class ThermalPrinterService {
     `;
   }
 
-  /**
+ /**
    * Prints 80mm Waiter Vault Handover Receipt
    */
   public printVaultReceipt(vault: WaiterVaultSession, handedCash?: number): void {
@@ -47,83 +47,91 @@ export class ThermalPrinterService {
     const variance = actual - expectedCash;
 
     const printWin = window.open('', '_blank', 'width=400,height=650');
-    if (printWin) {
-      printWin.document.write(`
-        <!DOCTYPE html>
-        <html lang="el">
-        <head>
-          <meta charset="UTF-8">
-          <title>Δελτίο Ταμείου - ${vault.waiterName}</title>
-          <style>
-            @page { size: 80mm auto; margin: 0; }
-            body {
-              font-family: 'Courier New', Courier, monospace;
-              width: 72mm;
-              margin: 0 auto;
-              padding: 12px 4px;
-              color: #000;
-              font-size: 12px;
-              line-height: 1.3;
-            }
-            .text-center { text-align: center; }
-            .font-bold { font-weight: bold; }
-            .divider { border-top: 1px dashed #000; margin: 8px 0; }
-            .item-row { display: flex; justify-content: space-between; margin-bottom: 4px; }
-            .header-title { font-size: 15px; font-weight: bold; }
-            .sig-box { margin-top: 24px; display: flex; justify-content: space-between; font-size: 10px; }
-          </style>
-        </head>
-        <body>
-          ${this.getStoreHeaderHtml('ΔΕΛΤΙΟ ΠΑΡΑΔΟΣΗΣ ΤΑΜΕΙΟΥ')}
-          <div class="divider"></div>
-          <div><strong>Σερβιτόρος:</strong> ${vault.waiterName}</div>
-          <div><strong>Έναρξη:</strong> ${new Date(vault.openedAt).toLocaleString('el-GR')}</div>
-          <div><strong>Έκδοση:</strong> ${dateStr}</div>
-          <div class="divider"></div>
-          <div class="item-row">
-            <span>Αρχικό Ταμείο (Ρέστα):</span>
-            <span>€${(vault.startingFloat || 0).toFixed(2)}</span>
-          </div>
-          <div class="item-row">
-            <span>Εισπράξεις Μετρητών:</span>
-            <span>€${(vault.cashCollected || 0).toFixed(2)}</span>
-          </div>
-          <div class="item-row">
-            <span>Εισπράξεις Καρτών (POS):</span>
-            <span>€${(vault.cardCollected || 0).toFixed(2)}</span>
-          </div>
-          <div class="divider"></div>
-          <div class="item-row font-bold">
-            <span>Αναμενόμενα Μετρητά:</span>
-            <span>€${expectedCash.toFixed(2)}</span>
-          </div>
-          <div class="item-row font-bold">
-            <span>Παραδοθέντα Μετρητά:</span>
-            <span>€${actual.toFixed(2)}</span>
-          </div>
-          <div class="item-row font-bold">
-            <span>Απόκλιση / Διαφορά:</span>
-            <span>${variance >= 0 ? '+' : ''}€${variance.toFixed(2)}</span>
-          </div>
-          <div class="divider"></div>
-          <div class="sig-box">
-            <div>___________________<br>Υπογραφή Σερβιτόρου</div>
-            <div>___________________<br>Υπογραφή Manager</div>
-          </div>
-          <div class="text-center" style="margin-top: 20px; font-size: 10px;">
-            *** ΕΣΩΤΕΡΙΚΗ ΧΡΗΣΗ ΤΑΜΕΙΟΥ ***
-          </div>
-          <script>
-            window.onload = function() {
-              window.print();
-              setTimeout(function() { window.close(); }, 500);
-            };
-          </script>
-        </body>
-        </html>
-      `);
-      printWin.document.close();
+    if (!printWin) {
+      console.warn('[ThermalPrinter] Popup blocked for vault handover receipt.');
+      return;
     }
+
+    printWin.document.write(`
+      <!DOCTYPE html>
+      <html lang="el">
+      <head>
+        <meta charset="UTF-8">
+        <title>Δελτίο Ταμείου - ${vault.waiterName}</title>
+        <style>
+          @page { size: 80mm auto; margin: 0; }
+          body {
+            font-family: 'Courier New', Courier, monospace;
+            width: 72mm;
+            margin: 0 auto;
+            padding: 12px 4px;
+            color: #000;
+            font-size: 12px;
+            line-height: 1.3;
+          }
+          .text-center { text-align: center; }
+          .font-bold { font-weight: bold; }
+          .divider { border-top: 1px dashed #000; margin: 8px 0; }
+          .item-row { display: flex; justify-content: space-between; margin-bottom: 4px; }
+          .header-title { font-size: 15px; font-weight: bold; }
+          .sig-box { margin-top: 24px; display: flex; justify-content: space-between; font-size: 10px; }
+        </style>
+      </head>
+      <body>
+        ${this.getStoreHeaderHtml('ΔΕΛΤΙΟ ΠΑΡΑΔΟΣΗΣ ΤΑΜΕΙΟΥ')}
+        <div class="divider"></div>
+        <div><strong>Σερβιτόρος:</strong> ${vault.waiterName}</div>
+        <div><strong>Έναρξη:</strong> ${new Date(vault.openedAt).toLocaleString('el-GR')}</div>
+        <div><strong>Έκδοση:</strong> ${dateStr}</div>
+        <div class="divider"></div>
+        <div class="item-row">
+          <span>Αρχικό Ταμείο (Ρέστα):</span>
+          <span>€${(vault.startingFloat || 0).toFixed(2)}</span>
+        </div>
+        <div class="item-row">
+          <span>Εισπράξεις Μετρητών:</span>
+          <span>€${(vault.cashCollected || 0).toFixed(2)}</span>
+        </div>
+        <div class="item-row">
+          <span>Εισπράξεις Καρτών (POS):</span>
+          <span>€${(vault.cardCollected || 0).toFixed(2)}</span>
+        </div>
+        <div class="divider"></div>
+        <div class="item-row font-bold">
+          <span>Αναμενόμενα Μετρητά:</span>
+          <span>€${expectedCash.toFixed(2)}</span>
+        </div>
+        <div class="item-row font-bold">
+          <span>Παραδοθέντα Μετρητά:</span>
+          <span>€${actual.toFixed(2)}</span>
+        </div>
+        <div class="item-row font-bold">
+          <span>Απόκλιση / Διαφορά:</span>
+          <span>${variance >= 0 ? '+' : ''}€${variance.toFixed(2)}</span>
+        </div>
+        <div class="divider"></div>
+        <div class="sig-box">
+          <div>___________________<br>Υπογραφή Σερβιτόρου</div>
+          <div>___________________<br>Υπογραφή Manager</div>
+        </div>
+        <div class="text-center" style="margin-top: 20px; font-size: 10px;">
+          *** ΕΣΩΤΕΡΙΚΗ ΧΡΗΣΗ ΤΑΜΕΙΟΥ ***
+        </div>
+        <script>
+          window.addEventListener('load', function() {
+            setTimeout(function() {
+              window.focus();
+              window.print();
+            }, 150);
+          });
+          window.addEventListener('afterprint', function() {
+            setTimeout(function() { window.close(); }, 200);
+          });
+        </script>
+      </body>
+      </html>
+    `);
+    printWin.document.close();
   }
 
   /**
@@ -349,7 +357,9 @@ export class ThermalPrinterService {
       ? tx.receiptType === '11.1'
         ? 'ΑΠΟΔΕΙΞΗ ΛΙΑΝΙΚΗΣ ΠΩΛΗΣΗΣ (11.1)'
         : 'ΑΠΟΔΕΙΞΗ ΠΑΡΟΧΗΣ ΥΠΗΡΕΣΙΩΝ (11.2)'
-      : 'ΔΕΛΤΙΟ ΠΑΡΑΓΓΕΛΙΑΣ (ΜΗ ΦΟΡΟΛΟΓΙΚΟ)';
+      : tx.receiptType === '11.1'
+        ? 'ΑΠΟΔΕΙΞΗ ΛΙΑΝΙΚΗΣ (ΜΗ ΣΗΜΑΣΜΕΝΗ 11.1)'
+        : 'ΑΠΟΔΕΙΞΗ ΥΠΗΡΕΣΙΩΝ (ΜΗ ΣΗΜΑΣΜΕΝΗ 11.2)';
 
     const qrImageUrl = tx.qrUrl
       ? `https://api.qrserver.com/v1/create-qr-code/?size=130x130&data=${encodeURIComponent(tx.qrUrl)}`
@@ -376,7 +386,10 @@ export class ThermalPrinterService {
       .join('');
 
     const printWin = window.open('', '_blank', 'width=400,height=700');
-    if (!printWin) return;
+    if (!printWin) {
+      console.warn('[ThermalPrinter] Popup blocked for receipt print.');
+      return;
+    }
 
     printWin.document.write(`
       <!DOCTYPE html>
@@ -424,7 +437,17 @@ export class ThermalPrinterService {
               </div>`
         }
         <div class="text-center" style="margin-top:12px; font-size:10px;">ΕΥΧΑΡΙΣΤΟΥΜΕ!</div>
-        <script>window.onload = function() { window.print(); setTimeout(function() { window.close(); }, 500); };</script>
+        <script>
+          window.addEventListener('load', function() {
+            setTimeout(function() {
+              window.focus();
+              window.print();
+            }, 150);
+          });
+          window.addEventListener('afterprint', function() {
+            setTimeout(function() { window.close(); }, 200);
+          });
+        </script>
       </body>
       </html>
     `);

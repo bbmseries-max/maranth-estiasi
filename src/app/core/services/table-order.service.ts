@@ -735,7 +735,7 @@ export class TableOrderService {
     tableId: string, 
     paymentMethod: 'CASH' | 'CARD' | 'DEBT', 
     currentEmp: Employee | null, 
-    onPaymentSuccessFn?: (saleRecord: SaleRecord) => void
+    onPaymentSuccessFn?: (saleRecord: SaleRecord) => void | Promise<void>
   ): Promise<void> {
     if (!this.db) return;
 
@@ -842,7 +842,15 @@ export class TableOrderService {
       } as Table) : t));
 
       if (finalizedSaleRecord && typeof onPaymentSuccessFn === 'function') {
-        onPaymentSuccessFn(finalizedSaleRecord);
+       const sale = finalizedSaleRecord as SaleRecord;
+console.log('[TEST 1 - SALE]', {
+  tableId,
+  paymentMethod,
+  grandTotal: sale.grandTotal,
+  saleId: sale.id
+});
+await onPaymentSuccessFn(sale);
+        await onPaymentSuccessFn(finalizedSaleRecord);
       }
 
     } catch (err: any) {

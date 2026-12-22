@@ -16,6 +16,9 @@ import {
   getDocs,
   deleteDoc,
   onSnapshot,
+  runTransaction,
+  serverTimestamp,
+  type Firestore,
   query,
   where,
   Unsubscribe
@@ -42,6 +45,27 @@ import {
   UnitOfMeasure,
   GreekVatRate
 } from '../modals';
+
+export type VaultLifecycleStatus = 'OPEN' | 'PAUSED' | 'CLOSED';
+
+export interface OpenVaultOptions {
+  startingFloat?: number;
+  shiftLogId?: string;
+  /** True for self-attach/resume; false to hard-block if an OPEN/PAUSED vault exists. */
+  reuseExisting?: boolean;
+}
+
+export class DuplicateActiveVaultError extends Error {
+  public readonly code = 'DUPLICATE_ACTIVE_VAULT';
+  public readonly existingVaultId: string;
+  public readonly existingStatus: VaultLifecycleStatus;
+
+  constructor(existingVaultId: string, existingStatus: VaultLifecycleStatus) {
+    super(`Active vault ${existingVaultId} is already ${existingStatus}`);
+    this.existingVaultId = existingVaultId;
+    this.existingStatus = existingStatus;
+  }
+}
 
 function cleanUndefined(obj: any): any {
   if (obj === null || typeof obj !== 'object') return obj;
@@ -106,6 +130,8 @@ export class RestaurantPosService {
   public auditLogs = signal<AuditLog[]>([]);
   public zReports = signal<DailyZReportSnapshot[]>([]);
   public salesHistory = signal<SaleRecord[]>([]);
+  private creditedSaleIds = new Set<string>();
+  private openingVaultPromises = new Map<string, Promise<WaiterVaultSession>>();
 
   public reserveTable = this.tableOrderService.reserveTable.bind(this.tableOrderService);
   public cancelReservation = this.tableOrderService.cancelReservation.bind(this.tableOrderService);
@@ -122,6 +148,10 @@ export class RestaurantPosService {
   public activeStoreId = computed(() => {
     return this.currentEmployee()?.storeId || this.tenantContext.currentStoreId();
   });
+
+  private getVaultLockKey(tenantId: string, storeId: string, waiterId: string): string {
+  return `${tenantId}__${storeId}__${waiterId}`;
+}
 
   // Occupied Tables Count
   public occupiedTablesCount = computed(() => {
@@ -414,7 +444,7 @@ export class RestaurantPosService {
   }
 
   // Vault Management (Query-Scoped)
-  private initVaultsSync(): void {
+  private initVaultsSync(syncClosingVault?: (vault: WaiterVaultSession) => void): void {
     if (!this.db) return;
 
     if (this.activeVaultsUnsub) {
@@ -429,66 +459,85 @@ export class RestaurantPosService {
       where('storeId', '==', storeId)
     );
 
-    this.activeVaultsUnsub = onSnapshot(vaultsQuery, (snap) => {
-      const vaultList: WaiterVaultSession[] = [];
+    this.activeVaultsUnsub = onSnapshot(
+      vaultsQuery,
+      (snap) => {
+        const vaultList: WaiterVaultSession[] = [];
 
-      snap.forEach(docSnap => {
-        const data = docSnap.data() as WaiterVaultSession;
-        vaultList.push({
-          ...data,
-          id: docSnap.id,
-          startingFloat: data.startingFloat ?? 0,
-          cashCollected: data.cashCollected ?? 0,
-          cardCollected: data.cardCollected ?? 0
+        snap.forEach((docSnap) => {
+          const data = docSnap.data() as WaiterVaultSession;
+          vaultList.push({
+            ...data,
+            id: docSnap.id,
+            startingFloat: Number(data.startingFloat ?? 0),
+            cashCollected: Number(data.cashCollected ?? 0),
+            cardCollected: Number(data.cardCollected ?? 0)
+          });
         });
-      });
 
-      vaultList.sort((a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime());
-      this.allVaultSessions.set(vaultList);
+        vaultList.sort(
+          (a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime()
+        );
+        this.allVaultSessions.set(vaultList);
 
-      const activeOnlyRaw = vaultList.filter(v => v.status === 'OPEN');
-
-      const localPending = this.activeVaultSession();
-      if (localPending && localPending.status === 'OPEN' && !activeOnlyRaw.some(v => v.id === localPending.id)) {
-        activeOnlyRaw.unshift(localPending);
-      }
-
-      // Deduplicate by waiterId so each employee can only ever have 1 active vault card
-      const seenWaiters = new Set<string>();
-      const activeOnly: WaiterVaultSession[] = [];
-      for (const v of activeOnlyRaw) {
-        if (seenWaiters.has(v.waiterId)) continue;
-        seenWaiters.add(v.waiterId);
-        activeOnly.push(v);
-      }
-
-      this.activeVaultSessions.set(activeOnly);
-
-      const emp = this.currentEmployee();
-      if (emp) {
+        // Capture prior session BEFORE mutating activeVaultSessions so close detection is accurate
         const previousActiveVault = this.activeVaultSession();
-        const myActiveVault = activeOnly.find(v => v.waiterId === emp.id);
-        this.activeVaultSession.set(myActiveVault || null);
 
-        // Only force-logout if the waiter previously HAD an active vault that was just closed
-        const isFloorStaff = (emp.role || '').toUpperCase() === 'WAITER';
-        const hadOpenVaultClosed =
-          !myActiveVault &&
-          vaultList.some(v => v.waiterId === emp.id && v.status === 'CLOSED') &&
-          previousActiveVault?.waiterId === emp.id;
+        const activeOnlyRaw = vaultList.filter((v) => v.status === 'OPEN');
 
-        if (isFloorStaff && hadOpenVaultClosed && !this.isInitialVaultsSync) {
-          console.warn(`[Vault] Active vault closed for ${emp.name}. Terminating session.`);
-          this.logoutEmployee();
+        // Only keep a local pending vault if it is not yet present in Firestore
+        if (
+          previousActiveVault &&
+          previousActiveVault.status === 'OPEN' &&
+          !activeOnlyRaw.some((v) => v.id === previousActiveVault.id)
+        ) {
+          activeOnlyRaw.unshift(previousActiveVault);
         }
-      } else {
-        this.activeVaultSession.set(null);
-      }
 
-      if (this.isInitialVaultsSync) {
-        this.isInitialVaultsSync = false;
-      }
-    }, (err) => console.error(`[Firestore/Security] Vaults sync error for ${tenantId}:`, err));
+        // Deduplicate by waiterId so each employee has at most one active vault card
+        const seenWaiters = new Set<string>();
+        const activeOnly: WaiterVaultSession[] = [];
+        for (const v of activeOnlyRaw) {
+          if (seenWaiters.has(v.waiterId)) continue;
+          seenWaiters.add(v.waiterId);
+          activeOnly.push(v);
+        }
+
+        this.activeVaultSessions.set(activeOnly);
+
+        const emp = this.currentEmployee();
+        if (emp) {
+          const myActiveVault = activeOnly.find((v) => v.waiterId === emp.id) || null;
+          this.activeVaultSession.set(myActiveVault);
+
+          const isFloorStaff = (emp.role || '').toUpperCase() === 'WAITER';
+          const hadOpenVaultClosed =
+            !myActiveVault &&
+            vaultList.some((v) => v.waiterId === emp.id && v.status === 'CLOSED') &&
+            previousActiveVault?.waiterId === emp.id;
+
+          if (isFloorStaff && hadOpenVaultClosed && !this.isInitialVaultsSync) {
+            console.warn(`[Vault] Active vault closed for ${emp.name}. Terminating session.`);
+            this.logoutEmployee();
+          }
+        } else {
+          this.activeVaultSession.set(null);
+        }
+
+        // Refresh any open closure modal with the newest server/local snapshot
+        if (syncClosingVault) {
+          const latestOpen = activeOnly[0];
+          if (latestOpen) {
+            syncClosingVault(latestOpen);
+          }
+        }
+
+        if (this.isInitialVaultsSync) {
+          this.isInitialVaultsSync = false;
+        }
+      },
+      (err) => console.error(`[Firestore/Security] Vaults sync error for ${tenantId}:`, err)
+    );
   }
 
   // Notification Delegates
@@ -527,23 +576,42 @@ export class RestaurantPosService {
           where('tenantId', '==', tenantId),
           where('storeId', '==', storeId),
           where('waiterId', '==', emp.id),
-          where('status', '==', 'OPEN')
+          where('status', 'in', ['OPEN', 'PAUSED'])
         );
         const vSnap = await getDocs(vQuery);
         if (!vSnap.empty) {
-          const openVaults = vSnap.docs.map(d => ({ ...(d.data() as WaiterVaultSession), id: d.id }));
-          openVaults.sort((a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime());
-          const primaryVault = openVaults[0];
+          const existingVaults = vSnap.docs.map(d => ({ ...(d.data() as WaiterVaultSession), id: d.id }));
+          existingVaults.sort((a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime());
+          const primaryVault = existingVaults[0];
 
           this.activeVaultSession.set(primaryVault);
-          this.activeVaultSessions.update(list => [
-            primaryVault,
-            ...list.filter(v => v.id !== primaryVault.id && v.waiterId !== emp.id)
-          ]);
+          if (primaryVault.status === 'OPEN') {
+            this.activeVaultSessions.update(list => [
+              primaryVault,
+              ...list.filter(v => v.id !== primaryVault.id && v.waiterId !== emp.id)
+            ]);
+          }
           return;
         }
       } catch (err) {
-        console.warn('[Vault] Error checking existing open vault:', err);
+        console.warn('[Vault] Error checking existing OPEN/PAUSED vault:', err);
+      }
+
+      try {
+        const vault = await this.openVault(emp, {
+          startingFloat: Math.max(0, customFloat),
+          reuseExisting: true
+        });
+        this.activeVaultSession.set(vault);
+        if (vault.status === 'OPEN') {
+          this.activeVaultSessions.update(list => [
+            vault,
+            ...list.filter(v => v.id !== vault.id && v.waiterId !== emp.id)
+          ]);
+        }
+        return;
+      } catch (err) {
+        console.warn('[Vault] Transactional openVault fallback on login:', err);
       }
     }
 
@@ -1028,24 +1096,37 @@ export class RestaurantPosService {
     currentEmp: Employee,
     targetWaiterVaultId?: string
   ): Promise<WaiterVaultSession> {
-    const activeVaults = await this.activeVaultSessions().filter(v => v.status === 'OPEN');
+    const activeVaults = this.activeVaultSessions().filter(v => v.status === 'OPEN');
+
+    let chosen: WaiterVaultSession | null = null;
 
     if (targetWaiterVaultId) {
-      const explicit = activeVaults.find(v => v.id === targetWaiterVaultId);
-      if (explicit) return explicit;
+      chosen = activeVaults.find(v => v.id === targetWaiterVaultId) || null;
     }
 
-    const personalVault =
-      activeVaults.find(v => v.waiterId === currentEmp.id) ||
-      (this.activeVaultSession()?.status === 'OPEN' ? this.activeVaultSession() : null);
-    if (personalVault) return personalVault;
-
-    if (activeVaults.length > 0) {
-      return activeVaults[0];
+    if (!chosen) {
+      chosen =
+        activeVaults.find(v => v.waiterId === currentEmp.id) ||
+        (this.activeVaultSession()?.status === 'OPEN' ? this.activeVaultSession() : null);
     }
 
-    await this.openWaiterVault(0, currentEmp);
-    return this.activeVaultSession()!;
+    if (!chosen && activeVaults.length > 0) {
+      chosen = activeVaults[0];
+    }
+
+    if (!chosen) {
+      await this.openWaiterVault(0, currentEmp);
+      chosen = this.activeVaultSession()!;
+    }
+
+    console.log('[TEST 2 - VAULT PICKED]', {
+      vaultId: chosen?.id,
+      waiterName: chosen?.waiterName,
+      cashBefore: chosen?.cashCollected,
+      cardBefore: chosen?.cardCollected
+    });
+
+    return chosen;
   }
 
   // Helper: Persist vault increment with guaranteed tenant/store scope
@@ -1053,33 +1134,81 @@ export class RestaurantPosService {
     targetVault: WaiterVaultSession | null,
     currentEmp: Employee,
     method: 'CASH' | 'CARD' | 'DEBT',
-    amount: number
+    amount: number,
+    saleId?: string
   ): Promise<void> {
-    if (!this.db || !targetVault || amount <= 0) return;
+    console.log('[VaultCredit CHECK]', {
+      hasDb: !!this.db,
+      vaultId: targetVault?.id,
+      method,
+      amount,
+      saleId
+    });
+
+    if (!this.db || !targetVault || amount <= 0) {
+      console.warn('[VaultCredit SKIPPED]', {
+        reason: !this.db ? 'NO_DB' : !targetVault ? 'NO_VAULT' : 'AMOUNT_LE_ZERO',
+        amount,
+        saleId
+      });
+      return;
+    }
+
+    if (saleId && this.creditedSaleIds.has(saleId)) {
+      console.warn('[VaultCredit DEDUPED]', { saleId, vaultId: targetVault.id, amount });
+      return;
+    }
+
+    if (saleId) {
+      this.creditedSaleIds.add(saleId);
+    }
 
     const { tenantId, storeId } = this.getActiveTenantAndStore();
-    const addedCash = method === 'CASH' ? amount : 0;
-    const addedCard = method === 'CARD' ? amount : 0;
+    const safeAmount = Number(amount) || 0;
+    const addedCash = method === 'CASH' ? safeAmount : 0;
+    const addedCard = method === 'CARD' ? safeAmount : 0;
+
+    const vaultRef = doc(this.db, 'vaults', targetVault.id);
+    const payload = {
+      id: targetVault.id,
+      tenantId: targetVault.tenantId || currentEmp.tenantId || tenantId,
+      storeId: targetVault.storeId || currentEmp.storeId || storeId,
+      waiterId: targetVault.waiterId || currentEmp.id,
+      waiterName: targetVault.waiterName || currentEmp.name,
+      openedAt: targetVault.openedAt || new Date().toISOString(),
+      startingFloat: Number(targetVault.startingFloat ?? 0),
+      cashCollected: increment(addedCash),
+      cardCollected: increment(addedCard)
+    };
+
+    console.log('[TEST 3 - VAULT CREDIT]', {
+      path: vaultRef.path,
+      method,
+      amount: safeAmount,
+      addedCash,
+      addedCard,
+      saleId
+    });
 
     try {
-      await setDoc(
-        doc(this.db, 'vaults', targetVault.id),
-        {
-          id: targetVault.id,
-          tenantId: targetVault.tenantId || currentEmp.tenantId || tenantId,
-          storeId: targetVault.storeId || currentEmp.storeId || storeId,
-          waiterId: targetVault.waiterId || currentEmp.id,
-          waiterName: targetVault.waiterName || currentEmp.name,
-          status: 'OPEN',
-          openedAt: targetVault.openedAt || new Date().toISOString(),
-          startingFloat: targetVault.startingFloat ?? 0,
-          cashCollected: increment(addedCash),
-          cardCollected: increment(addedCard)
-        },
-        { merge: true }
-      );
+      await setDoc(vaultRef, payload, { merge: true });
+      console.log('[TEST 4 - FIRESTORE SAVED]', {
+        path: vaultRef.path,
+        addedCash,
+        addedCard,
+        saleId
+      });
     } catch (e) {
-      console.error('Error incrementing vault totals:', e);
+      // Allow retry if Firestore itself rejected the write
+      if (saleId) {
+        this.creditedSaleIds.delete(saleId);
+      }
+      console.error('[TEST 4 - FIRESTORE ERROR]', {
+        path: vaultRef.path,
+        error: e,
+        saleId
+      });
+      throw e;
     }
   }
 
@@ -1101,7 +1230,7 @@ export class RestaurantPosService {
       method,
       currentEmp,
       async (sale: SaleRecord) => {
-        await this.creditVaultAmount(targetVault, currentEmp, method, sale.grandTotal || 0);
+        await this.creditVaultAmount(targetVault, currentEmp, method, sale.grandTotal || 0, sale.id);
 
         this.logAudit(
           'PARTIAL_PAYMENT_RECEIVED',
@@ -1167,7 +1296,7 @@ export class RestaurantPosService {
     try {
       if (this.db) {
         await setDoc(doc(this.db, 'sales', saleRecord.id), cleanUndefined(saleRecord));
-        await this.creditVaultAmount(targetVault, currentEmp, method, settledAmount);
+        await this.creditVaultAmount(targetVault, currentEmp, method, settledAmount, saleRecord.id);
       }
 
       if (remainingTotal <= 0.01) {
@@ -1246,7 +1375,7 @@ export class RestaurantPosService {
     }
 
     return this.tableOrderService.settleTablePayment(tableId, paymentMethod, currentEmp, async (sale) => {
-      await this.creditVaultAmount(targetVault, currentEmp, paymentMethod, sale.grandTotal || 0);
+      await this.creditVaultAmount(targetVault, currentEmp, paymentMethod, sale.grandTotal || 0, sale.id);
 
       this.logAudit(
         'PAYMENT_RECEIVED',
@@ -1460,89 +1589,101 @@ export class RestaurantPosService {
     return 2; // Default 13% for Estiasi
   }
 
+  private printingSaleIds = new Set<string>();
+
   private async issueAndPrintFiscalSale(sale: SaleRecord): Promise<void> {
-    const isTakeaway =
-      sale.tableId === 'takeaway-counter' ||
-      String(sale.tableId || '').endsWith('takeaway-counter') ||
-      Number(sale.tableNumber) === 99;
-    const receiptType = isTakeaway ? '11.1' : '11.2';
-    const currentMode = this.fiscalMode();
-    const isExs2Mode = currentMode === 'FISCAL_EXS2';
-
-    const vatMap = new Map<number, { net: number; vat: number }>();
-    const items = (sale.items || [])
-      .filter((i: any) => i.status !== 'VOIDED')
-      .map((i: any) => {
-        const qty = Number(i.quantity || 1);
-        const unitGross = Number(i.finalItemPrice ?? i.unitPrice ?? i.price ?? 0);
-        const rate = Number(i.taxRate ?? 13);
-        const lineGross = unitGross * qty;
-        const lineNet = Number((lineGross / (1 + rate / 100)).toFixed(2));
-        const lineVat = Number((lineGross - lineNet).toFixed(2));
-
-        const prev = vatMap.get(rate) || { net: 0, vat: 0 };
-        vatMap.set(rate, {
-          net: Number((prev.net + lineNet).toFixed(2)),
-          vat: Number((prev.vat + lineVat).toFixed(2)),
-        });
-
-        return {
-          name: i.productName || i.name || 'Είδος',
-          quantity: qty,
-          price: unitGross,
-          vatRate: rate,
-        };
-      });
-
-    // Equal-split partial bill check (when sale.grandTotal differs from full items sum)
-    const isEqualSplit =
-      vatMap.size === 0 ||
-      Math.abs(items.reduce((s, x) => s + x.price * x.quantity, 0) - sale.grandTotal) >= 0.05;
-
-    const vatAmounts = !isEqualSplit
-      ? Array.from(vatMap.entries()).map(([rate, v]) => ({ rate, net: v.net, vat: v.vat }))
-      : [{ rate: 13, net: sale.subtotalNet, vat: sale.totalTax }];
-
-    const effectiveItems =
-      !isEqualSplit && items.length > 0
-        ? items
-        : [{ name: 'Μερίδιο Λογαριασμού', quantity: 1, price: sale.grandTotal, vatRate: 13 }];
-
-    // 1. Hardware FHM (eXS II via Maranth Bridge) when FISCAL_EXS2 is active
-    let bridgeResult: FhmIssueResult | null = null;
-    if (isExs2Mode) {
-      bridgeResult = await this.fhmBridge.issueReceipt({
-        paymentMethod: sale.paymentMethod === 'CARD' ? 'CARD' : 'CASH',
-        totalAmount: Number(sale.grandTotal.toFixed(2)),
-        items: effectiveItems.map((item) => ({
-          name: item.name,
-          quantity: item.quantity,
-          price: Number(item.price.toFixed(2)),
-          vatRate: this.mapEstiasiVatCode(item.vatRate),
-        })),
-      });
-
-      if (!bridgeResult.ok) {
-        throw new Error(bridgeResult.error || 'Ο φορολογικός μηχανισμός (eXS II) δεν απάντησε.');
-      }
+    if (sale?.id && this.printingSaleIds.has(sale.id)) {
+      console.warn('[FiscalPrint] Skipped duplicate print for sale:', sale.id);
+      return;
+    }
+    if (sale?.id) {
+      this.printingSaleIds.add(sale.id);
     }
 
-    // 2. Keep existing myDATA / FiscalSync record & thermal printer flow
-    const tx = await this.fiscalSync.processSale({
-      localOrderId: sale.id,
-      storeCode: sale.storeId || 'store-1',
-      timestamp: Date.now(),
-      fiscalMode: (isExs2Mode ? 'FISCAL_EXS2' : 'NONE') as any,
-      receiptType,
-      paymentMethod: sale.paymentMethod,
-      totalGross: sale.grandTotal,
-      vatAmounts,
-      items: effectiveItems,
-    });
+    try {
+      const isTakeaway =
+        sale.tableId === 'takeaway-counter' ||
+        String(sale.tableId || '').endsWith('takeaway-counter') ||
+        Number(sale.tableNumber) === 99;
+      const receiptType = isTakeaway ? '11.1' : '11.2';
+      const currentMode = this.fiscalMode();
+      const isExs2Mode = currentMode === 'FISCAL_EXS2';
 
-    if (!isExs2Mode) {
-      const tableLabel = isTakeaway ? 'Takeaway #99' : `Τραπέζι #${sale.tableNumber}`;
-      this.thermalPrinter.printFiscalReceipt(tx, tableLabel, sale.waiterName);
+      const vatMap = new Map<number, { net: number; vat: number }>();
+      const items = (sale.items || [])
+        .filter((i: any) => i.status !== 'VOIDED')
+        .map((i: any) => {
+          const qty = Number(i.quantity || 1);
+          const unitGross = Number(i.finalItemPrice ?? i.unitPrice ?? i.price ?? 0);
+          const rate = Number(i.taxRate ?? 13);
+          const lineGross = unitGross * qty;
+          const lineNet = Number((lineGross / (1 + rate / 100)).toFixed(2));
+          const lineVat = Number((lineGross - lineNet).toFixed(2));
+
+          const prev = vatMap.get(rate) || { net: 0, vat: 0 };
+          vatMap.set(rate, {
+            net: Number((prev.net + lineNet).toFixed(2)),
+            vat: Number((prev.vat + lineVat).toFixed(2)),
+          });
+
+          return {
+            name: i.productName || i.name || 'Είδος',
+            quantity: qty,
+            price: unitGross,
+            vatRate: rate,
+          };
+        });
+
+      const isEqualSplit =
+        vatMap.size === 0 ||
+        Math.abs(items.reduce((s, x) => s + x.price * x.quantity, 0) - sale.grandTotal) >= 0.05;
+
+      const vatAmounts = !isEqualSplit
+        ? Array.from(vatMap.entries()).map(([rate, v]) => ({ rate, net: v.net, vat: v.vat }))
+        : [{ rate: 13, net: sale.subtotalNet, vat: sale.totalTax }];
+
+      const effectiveItems =
+        !isEqualSplit && items.length > 0
+          ? items
+          : [{ name: 'Μερίδιο Λογαριασμού', quantity: 1, price: sale.grandTotal, vatRate: 13 }];
+
+      if (isExs2Mode) {
+        const bridgeResult = await this.fhmBridge.issueReceipt({
+          paymentMethod: sale.paymentMethod === 'CARD' ? 'CARD' : 'CASH',
+          totalAmount: Number(sale.grandTotal.toFixed(2)),
+          items: effectiveItems.map((item) => ({
+            name: item.name,
+            quantity: item.quantity,
+            price: Number(item.price.toFixed(2)),
+            vatRate: this.mapEstiasiVatCode(item.vatRate),
+          })),
+        });
+
+        if (!bridgeResult.ok) {
+          throw new Error(bridgeResult.error || 'Ο φορολογικός μηχανισμός (eXS II) δεν απάντησε.');
+        }
+      }
+
+      const tx = await this.fiscalSync.processSale({
+        localOrderId: sale.id,
+        storeCode: sale.storeId || 'store-1',
+        timestamp: Date.now(),
+        fiscalMode: (isExs2Mode ? 'FISCAL_EXS2' : 'NONE') as any,
+        receiptType,
+        paymentMethod: sale.paymentMethod,
+        totalGross: sale.grandTotal,
+        vatAmounts,
+        items: effectiveItems,
+      });
+
+      if (!isExs2Mode) {
+        const tableLabel = isTakeaway ? 'Takeaway #99' : `Τραπέζι #${sale.tableNumber}`;
+        this.thermalPrinter.printFiscalReceipt(tx, tableLabel, sale.waiterName);
+      }
+    } finally {
+      if (sale?.id) {
+        setTimeout(() => this.printingSaleIds.delete(sale.id), 1500);
+      }
     }
   }
 
@@ -1606,4 +1747,107 @@ export class RestaurantPosService {
 
     return takeawayTable;
   }
+
+  public async openVault(
+  employee: Employee,
+  options: OpenVaultOptions = {}
+): Promise<WaiterVaultSession> {
+  if (!this.db) {
+    throw new Error('FIRESTORE_NOT_INITIALIZED');
+  }
+
+  const { tenantId: activeTenant, storeId: activeStore } = this.getActiveTenantAndStore();
+  const tenantId = employee.tenantId || activeTenant;
+  const storeId = employee.storeId || activeStore;
+  const waiterId = employee.id;
+
+  if (!tenantId || !storeId || !waiterId) {
+    throw new Error('MISSING_VAULT_SCOPE');
+  }
+
+  const lockKey = this.getVaultLockKey(tenantId, storeId, waiterId);
+  const inflight = this.openingVaultPromises.get(lockKey);
+  if (inflight) {
+    return inflight;
+  }
+
+  const task = this.runOpenVaultTransaction(this.db, employee, tenantId, storeId, lockKey, options)
+    .finally(() => {
+      this.openingVaultPromises.delete(lockKey);
+    });
+
+  this.openingVaultPromises.set(lockKey, task);
+  return task;
+}
+
+private async runOpenVaultTransaction(
+  db: Firestore,
+  employee: Employee,
+  tenantId: string,
+  storeId: string,
+  lockKey: string,
+  options: OpenVaultOptions
+): Promise<WaiterVaultSession> {
+  const lockRef = doc(db, 'activeVaultLocks', lockKey);
+  const reuseExisting = options.reuseExisting ?? false;
+
+  return runTransaction(db, async (tx) => {
+    const lockSnap = await tx.get(lockRef);
+
+    if (lockSnap.exists()) {
+      const lockData = lockSnap.data() as { vaultId?: string; status?: VaultLifecycleStatus };
+      if (lockData.vaultId) {
+        const existingVaultRef = doc(db, 'vaults', lockData.vaultId);
+        const existingVaultSnap = await tx.get(existingVaultRef);
+
+        if (existingVaultSnap.exists()) {
+          const existingVault = existingVaultSnap.data() as WaiterVaultSession;
+          const status = existingVault.status as VaultLifecycleStatus;
+
+          if (status === 'OPEN' || status === 'PAUSED') {
+            if (reuseExisting) {
+              return existingVault;
+            }
+            throw new DuplicateActiveVaultError(existingVault.id, status);
+          }
+        }
+      }
+    }
+
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const vaultId = `VAULT-${employee.id}-${now}`;
+    const shiftLogId = options.shiftLogId ?? `SHIFT-${employee.id}-${now}`;
+    const startingFloat = Number(options.startingFloat ?? 0);
+
+    const newVault: WaiterVaultSession = {
+      id: vaultId,
+      shiftLogId,
+      tenantId,
+      storeId,
+      waiterId: employee.id,
+      waiterName: employee.name,
+      status: 'OPEN',
+      openedAt: nowIso,
+      startingFloat,
+      cashCollected: 0,
+      cardCollected: 0
+    };
+
+    const vaultRef = doc(db, 'vaults', vaultId);
+    tx.set(vaultRef, newVault);
+    tx.set(lockRef, {
+      vaultId,
+      tenantId,
+      storeId,
+      waiterId: employee.id,
+      status: 'OPEN',
+      updatedAt: serverTimestamp()
+    });
+
+    return newVault;
+  });
+}
+
+
 }

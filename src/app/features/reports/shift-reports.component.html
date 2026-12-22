@@ -149,7 +149,7 @@
                           ? 'bg-red-600 hover:bg-red-500 text-white active:scale-95 cursor-pointer'
                           : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed opacity-70'">
                   <span>🔒</span>
-                  <span>Αποδοχή & Κλείσιμο Z</span>
+                  <span>Κλείσιμο Ημέρας (Συγκεντρωτικό)</span>
                 </button>
               </div>
             </div>
@@ -415,7 +415,6 @@
                   <th class="py-3 px-3">Ωρομίσθιο</th>
                   <th class="py-3 px-3">Εκτιμώμενη Αμοιβή</th>
                   <th class="py-3 px-3 text-center">Κατάσταση</th>
-                  <th class="py-3 px-3 text-right">Ενέργεια</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-slate-800/60">
@@ -472,18 +471,6 @@
                             <span>Κλείσιμο</span>
                           </button>
                         </div>
-                      } @else {
-                        <span class="text-slate-600 text-xs">-</span>
-                      }
-                    </td>
-                    <td class="py-3.5 px-3 text-right">
-                      @if (activeShift) {
-                        <button 
-                          (click)="closeSingleStaffShift(emp)"
-                          class="px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white text-xs font-bold rounded-xl shadow-md transition flex items-center gap-1 ml-auto cursor-pointer">
-                          <span>🔒</span>
-                          <span>Κλείσιμο</span>
-                        </button>
                       } @else {
                         <span class="text-slate-600 text-xs">-</span>
                       }

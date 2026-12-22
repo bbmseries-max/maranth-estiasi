@@ -2,6 +2,7 @@ import { Component, inject, signal, computed } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
+import { doc, updateDoc } from 'firebase/firestore';
 import { ModifierGroup, ModifierOption } from '../../core/modals';
 import { GreekVatRate } from '../../core/modals/restaurant-pos.modals';
 import { RestaurantPosService } from '../../core/services/restaurant-pos.service';
@@ -60,6 +61,8 @@ public modifierGroups = computed(() => this.posService.inventoryService.modifier
   public receivingUnit: 'KG' | 'LITER' | 'PCS' | 'PACK' = 'KG';
   public receivingUnitPrice = 0;
   public receivingVat = 13;
+  public tableNumberInput = '';
+  public tableNameInput = '';
 
   // Spoilage Tab Fields
   public spoilageItemName = '';
@@ -88,11 +91,12 @@ public modifierGroups = computed(() => this.posService.inventoryService.modifier
   public editProdCost = 0;
   public editProdVat = 13;
   public editProdIsPined = false;
+  public editingStaffId = signal<string | null>(null);
 
   // Table Modal Fields
   public showTableModal = signal<boolean>(false);
   public editingTableId = signal<string | null>(null);
-  public tableNumberInput: string = '1';
+  //public tableNumberInput: string = '1';
   public tableSeatsInput = 4;
   public tableZoneInput = 'Σάλα';
   public tableErrorMessage = signal<string>('');
@@ -388,30 +392,40 @@ public async promptDeleteModifierGroup(group: ModifierGroup): Promise<void> {
     this.tableZoneInput = table.zone || table.section || 'Σάλα';
     this.tableErrorMessage.set('');
     this.showTableModal.set(true);
+    const raw = String(table.number || '');
+const parts = raw.split(' - ');
+this.tableNumberInput = parts[0] || '';
+this.tableNameInput = parts.slice(1).join(' - ') || '';
   }
 
 public saveTableDetails(): void {
   const targetId = this.editingTableId();
-  
-  // 1. Keep table number/code as a trimmed string (e.g., "A1", "B2", "1")
-  const tableNameOrCode = String(this.tableNumberInput || '').trim();
+
+  // 1. Keep both inputs as trimmed strings
+  const trimmedNumber = String(this.tableNumberInput || '').trim();
+  const trimmedName = String(this.tableNameInput || '').trim();
   const parsedSeats = parseInt(String(this.tableSeatsInput).trim(), 10) || 4;
 
-  // 2. Validate that the name/code is not empty
-  if (!tableNameOrCode) {
-    this.tableErrorMessage.set('Παρακαλώ εισάγετε όνομα ή κωδικό τραπεζιού (π.χ. 1, A1, B2).');
+  // 2. Validate that at least one of number or name is provided
+  if (!trimmedNumber && !trimmedName) {
+    this.tableErrorMessage.set('Παρακαλώ εισάγετε αριθμό, όνομα ή και τα δύο (π.χ. 7, Παράθυρο, ή 7 - Παράθυρο).');
     return;
   }
 
-  // 3. Map Greek UI zones with explicit union typing
-  const section: 'OUTDOOR' | 'BAR' | 'VIP' | 'INDOOR' = 
-    this.tableZoneInput === 'Αυλή' ? 'OUTDOOR' : 
-    this.tableZoneInput === 'Bar' ? 'BAR' : 
+  // 3. Combine into `number` so existing sala cards & Firestore schema keep working as-is
+  const tableDisplay =
+    trimmedNumber && trimmedName
+      ? `${trimmedNumber} - ${trimmedName}`
+      : trimmedName || trimmedNumber;
+
+  // 4. Map Greek UI zones with explicit union typing
+  const section: 'OUTDOOR' | 'BAR' | 'VIP' | 'INDOOR' =
+    this.tableZoneInput === 'Αυλή' ? 'OUTDOOR' :
+    this.tableZoneInput === 'Bar' ? 'BAR' :
     this.tableZoneInput === 'VIP' ? 'VIP' : 'INDOOR';
 
-  // 4. Payload accepts string or number
   const tableData = {
-    number: tableNameOrCode,
+    number: tableDisplay,
     seats: parsedSeats,
     zone: this.tableZoneInput,
     section: section
@@ -437,28 +451,79 @@ public saveTableDetails(): void {
     }
   }
 
-  public saveNewStaff(): void {
-    if (!this.newStaffName.trim() || this.newStaffPin.length < 4) {
-      this.staffErrorMessage.set('Το όνομα και το PIN (4-8 ψηφία) είναι υποχρεωτικά.');
-      return;
-    }
+// When clicking "+ Νέος Υπάλληλος"
+public openNewStaffModal(): void {
+  this.editingStaffId.set(null);
+  this.newStaffName = '';
+  this.newStaffPin = '';
+  this.newStaffHourlyRate = 5;
+  this.newStaffRole = 'WAITER';
+  this.staffErrorMessage.set('');
+  this.showNewStaffModal.set(true);
+}
 
-    const res = this.posService.addEmployee({
-      name: this.newStaffName.trim(),
-      pinCode: this.newStaffPin.trim(),
-      role: this.newStaffRole,
-      hourlyRate: Number(this.newStaffHourlyRate) || 7.0
-    });
+// When clicking "✏️ Επεξεργασία" / "🔑 PIN" next to Pause
+public openEditStaffModal(emp: any): void {
+  this.editingStaffId.set(emp.id);
+  this.newStaffName = emp.name || '';
+  this.newStaffPin = emp.pinCode || emp.pin || '';
+  this.newStaffHourlyRate = emp.hourlyRate ?? 7.0;
+  this.newStaffRole = emp.role || 'WAITER';
+  this.staffErrorMessage.set('');
+  this.showNewStaffModal.set(true);
+}
 
-    if (res.success) {
+  public async saveNewStaff(): Promise<void> {
+  const name = this.newStaffName.trim();
+  const pinCode = this.newStaffPin.trim();
+  const hourlyRate = Number(this.newStaffHourlyRate) || 7.0;
+
+  if (!name || pinCode.length < 4) {
+    this.staffErrorMessage.set('Το όνομα και το PIN (4-8 ψηφία) είναι υποχρεωτικά.');
+    return;
+  }
+
+  const targetId = this.editingStaffId();
+
+  // EDIT existing employee
+  if (targetId) {
+    try {
+      await updateDoc(doc(this.posService.db, 'employees', targetId), {
+        name,
+        pinCode,
+        role: this.newStaffRole,
+        hourlyRate,
+        updatedAt: new Date().toISOString()
+      });
       this.newStaffName = '';
       this.newStaffPin = '';
+      this.editingStaffId.set(null);
       this.staffErrorMessage.set('');
       this.showNewStaffModal.set(false);
-    } else {
-      this.staffErrorMessage.set(res.message);
+    } catch (err) {
+      console.error('Update employee error:', err);
+      this.staffErrorMessage.set('Αποτυχία ενημέρωσης υπαλλήλου. Ελέγξτε τα δικαιώματα.');
     }
+    return;
   }
+
+  // CREATE new employee
+  const res = this.posService.addEmployee({
+    name,
+    pinCode,
+    role: this.newStaffRole,
+    hourlyRate
+  });
+
+  if (res.success) {
+    this.newStaffName = '';
+    this.newStaffPin = '';
+    this.staffErrorMessage.set('');
+    this.showNewStaffModal.set(false);
+  } else {
+    this.staffErrorMessage.set(res.message);
+  }
+}
 
   public toggleEmployeeStatus(id: string, active: boolean): void {
     this.posService.toggleEmployeeActiveStatus(id, active);

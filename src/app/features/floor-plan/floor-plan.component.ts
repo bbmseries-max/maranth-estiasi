@@ -1,6 +1,6 @@
 // src/app/features/floor-plan/floor-plan.component.ts
 
-import { Component, inject, signal, computed, ChangeDetectionStrategy } from '@angular/core';
+import { Component, inject, signal, Output, EventEmitter, computed, ChangeDetectionStrategy } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { AuthShiftService } from '../../core/services/auth-shift.service';
 import { VaultClosureModalComponent } from '../staff/components/vault-closure-modal/vault-closure-modal.component';
@@ -49,6 +49,43 @@ export class FloorPlanComponent {
       : all.filter(t => (t.zone === zone || t.section === zone));
 
     return this.sortTables(result);
+  });
+
+  @Output() vaultOpened = new EventEmitter<WaiterVaultSession>();
+isOpeningVault = false;
+
+async onConfirmOpenVault(startingFloat: number): Promise<void> {
+  const emp = this.posService.currentEmployee();
+  if (!emp || this.isOpeningVault) return;
+
+  this.isOpeningVault = true;
+  try {
+    const vault = await this.posService.openVault(emp, {
+      startingFloat: Number(startingFloat) || 0,
+      reuseExisting: false
+    });
+    this.vaultOpened.emit(vault);
+  } catch (err: any) {
+    if (err?.code === 'DUPLICATE_ACTIVE_VAULT') {
+      alert(`Υπάρχει ήδη ανοιχτό/παγωμένο ταμείο (${err.existingStatus}) για αυτόν τον υπάλληλο.`);
+      return;
+    }
+    console.error('[OpenVault Error]', err);
+    alert('Αποτυχία ανοίγματος ταμείου.');
+  } finally {
+    this.isOpeningVault = false;
+  }
+}
+
+  public liveClosingVault = computed<WaiterVaultSession | null>(() => {
+    const selected = this.closingVault();
+    if (!selected) return null;
+
+    const fromAll = this.posService.allVaultSessions().find(v => v.id === selected.id);
+    if (fromAll) return fromAll;
+
+    const fromActive = this.posService.activeVaultSessions().find(v => v.id === selected.id);
+    return fromActive ?? selected;
   });
 
   ngOnInit(): void {
@@ -295,8 +332,15 @@ export class FloorPlanComponent {
       );
     }
 
+    // Log out when closing own vault, except for MANAGER so they can finish closing the business day
     const activeEmp = this.authShiftService.currentEmployee();
-    if (activeEmp && (activeEmp.id === currentVault.waiterId || activeEmp.name === currentVault.waiterName)) {
+    const isManager = activeEmp?.role === 'MANAGER';
+
+    if (
+      activeEmp &&
+      !isManager &&
+      (activeEmp.id === currentVault.waiterId || activeEmp.name === currentVault.waiterName)
+    ) {
       this.posService.logoutEmployee();
       this.authShiftService.logoutEmployee();
     }

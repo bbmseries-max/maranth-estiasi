@@ -151,9 +151,15 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
       );
     }
 
-    // Log out only if the logged-in user closed their own vault
+    // Log out when closing own vault, except for MANAGER so they can finish closing the business day
     const current = this.posService.currentEmployee();
-    if (current && (current.id === vault.waiterId || current.name === vault.waiterName)) {
+    const isManager = current?.role === 'MANAGER';
+
+    if (
+      current &&
+      !isManager &&
+      (current.id === vault.waiterId || current.name === vault.waiterName)
+    ) {
       this.posService.logoutEmployee();
       this.authShiftService.logoutEmployee();
     }
@@ -163,23 +169,32 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
   }
 
   public closeBusinessDay(): void {
-    const openCount = this.openVaultCount();
-    if (openCount > 0) {
-      alert(`⚠️ Υπάρχουν ακόμη ${openCount} ανοιχτά ταμεία σερβιτόρων. Κλείστε τα πρώτα πριν το τελικό Z-Report.`);
-      return;
-    }
+  const openCount = this.openVaultCount();
+  if (openCount > 0) {
+    alert(`⚠️ Υπάρχουν ακόμη ${openCount} ανοιχτά ταμεία σερβιτόρων. Κλείστε τα πρώτα πριν το τελικό Κλείσιμο Ημέρας.`);
+    return;
+  }
 
-    if (confirm(
-      `Αποδοχή & Κλείσιμο Ημέρας (Z-Report);\n\n` +
-      `• Μετρητά: €${this.totalCashInVaults().toFixed(2)}\n` +
-      `• Κάρτες: €${this.totalCardInVaults().toFixed(2)}\n` +
-      `• Διαφορά Ταμείων: €${this.totalVarianceInWindow().toFixed(2)}`
-    )) {
+  if (confirm(
+    `Κλείσιμο Ημέρας (Συγκεντρωτικό - Μη Φορολογικό);\n\n` +
+    `• Μετρητά: €${this.totalCashInVaults().toFixed(2)}\n` +
+    `• Κάρτες: €${this.totalCardInVaults().toFixed(2)}\n` +
+    `• Διαφορά Ταμείων: €${this.totalVarianceInWindow().toFixed(2)}`
+  )) {
+    try {
       const snapshot = this.posService.closeDayAndGenerateZReport();
-      this.printSnapshotZReport(snapshot);
+      try {
+        this.printSnapshotZReport(snapshot);
+      } catch (printErr) {
+        console.warn('Printer offline during day close:', printErr);
+      }
       this.cdr.markForCheck();
+    } catch (err) {
+      console.error('Error closing business day:', err);
+      alert('Σφάλμα κατά το κλείσιμο της ημέρας. Δοκιμάστε ξανά.');
     }
   }
+}
 
   public printCurrentZReport(): void {
     const vat = this.posService.vatBreakdown();
