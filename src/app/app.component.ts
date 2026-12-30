@@ -8,11 +8,12 @@ import { RestaurantPosService } from './core/services/restaurant-pos.service';
 import { AuthShiftService } from './core/services/auth-shift.service';
 import { FiscalSyncService } from './core/services/fiscal-sync.service';
 import { ConnectionStatusService } from './core/services/connection-status.service';
+import { OpenVaultModalComponent } from './shared/components/open-vault-modal/open-vault-modal.component';
 
 @Component({
   selector: 'app-root',
   standalone: true,
-  imports: [CommonModule, RouterLink, RouterOutlet, RouterLinkActive, SlicePipe],
+  imports: [CommonModule, RouterLink, OpenVaultModalComponent, RouterOutlet, RouterLinkActive, SlicePipe],
   templateUrl: './app.component.html'
 })
 export class AppComponent implements OnInit {

@@ -492,7 +492,10 @@ export class OrderTerminalComponent implements OnInit {
     this.isProcessing.set(true);
     try {
       await this.posService.settleTablePayment(tableId, method);
-      this.router.navigate(['/t', this.currentSlug(), 'floor-plan'], { replaceUrl: true });
+      if (this.posService.openVaultModalRequested() || !this.posService.hasOpenVaultForCurrentEmployee()) {
+        return;
+      }
+      await this.router.navigate(['/t', this.currentSlug(), 'floor-plan'], { replaceUrl: true });
     } catch (err) {
       console.error('Payment error:', err);
       alert('Σφάλμα κατά την ολοκλήρωση της πληρωμής.');
@@ -645,7 +648,7 @@ export class OrderTerminalComponent implements OnInit {
 
     this.isProcessing.set(true);
     try {
-      const res = await this.posService.settlePartialItems(tableId, itemIds, method);
+          const res = await this.posService.settlePartialItems(tableId, itemIds, method);
       if (res?.success) {
         settledItems.forEach(orderItem => {
           const matchingProd = this.products().find(p => p.id === orderItem.productId);
@@ -660,7 +663,7 @@ export class OrderTerminalComponent implements OnInit {
         if (res.remainingTotal <= 0.01) {
           await this.router.navigate(['/t', this.currentSlug(), 'floor-plan'], { replaceUrl: true });
         }
-      } else {
+      } else if (!this.posService.openVaultModalRequested()) {
         alert('Σφάλμα κατά τον μερικό διαχωρισμό.');
       }
     } catch (err) {

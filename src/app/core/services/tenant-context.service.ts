@@ -55,48 +55,50 @@ export class TenantContextService implements OnDestroy {
   };
 
   public readonly registeredStores: StoreProfile[] = [
-  {
-    tenantId: 'coffee-shop-demo',
-    storeId: 'coffee-shop-demo',
-    name: 'Coffee shop demo',
-    badge: 'DEMO',
-    city: 'Athens',
-    icon: '☕',
-    themeColor: 'sky',
-    isDemo: true,
-    isActive: true,
-    subscription: {
-      tier: 'ENTERPRISE',
-      status: 'ACTIVE',
-      trialStartsOnFirstOpen: false
+    {
+      tenantId: 'coffee-shop-demo',
+      storeId: 'coffee-shop-demo',
+      name: 'Coffee shop demo',
+      badge: 'DEMO',
+      city: 'Athens',
+      icon: '☕',
+      themeColor: 'sky',
+      isDemo: true,
+      isActive: true,
+      subscription: {
+        tier: 'ENTERPRISE',
+        status: 'ACTIVE',
+        trialStartsOnFirstOpen: false
+      }
+    },
+    {
+      tenantId: 'caffe-one',
+      storeId: 'caffe-one',
+      name: 'Caffe one',
+      badge: 'CO',
+      city: 'Athens',
+      icon: '✨',
+      themeColor: 'emerald',
+      isActive: true,
+      subscription: {
+        tier: 'PAID_ANNUAL',
+        status: 'ACTIVE',
+        validUntil: '2027-11-29T23:59:59Z',
+        trialStartsOnFirstOpen: false
+      }
     }
-  },
-  {
-    tenantId: 'caffe-one',
-    storeId: 'caffe-one',
-    name: 'Caffe one',
-    badge: 'CO',
-    city: 'Athens',
-    icon: '✨',
-    themeColor: 'emerald',
-    isActive: true,
-    subscription: {
-      tier: 'PAID_ANNUAL',
-      status: 'ACTIVE',
-      validUntil: '2027-11-29T23:59:59Z',
-      trialStartsOnFirstOpen: false
-    }
-  }
-];
+  ];
 
-  private readonly defaultStore = this.registeredStores[1]; // Safe Showcase Demo fallback
+  // Safe Showcase Demo fallback (index 0 = coffee-shop-demo)
+  private readonly defaultStore = this.registeredStores[0];
 
   public currentTenantId = signal<string>(
-    this.readStorage('active_tenant_id') || this.defaultStore.tenantId
+    (this.readStorage('active_tenant_id') || this.defaultStore.tenantId).trim().toLowerCase()
   );
 
+  // Strictly derived from currentTenantId so stale 'store-1' in localStorage cannot override it
   public currentStoreId = signal<string>(
-    this.readStorage('active_store_id') || this.resolveStoreId(this.currentTenantId())
+    this.resolveStoreId(this.currentTenantId())
   );
 
   // Live Firestore tenant profile fetched from /tenants/{tenantId}
@@ -105,12 +107,12 @@ export class TenantContextService implements OnDestroy {
   public activeStore = computed<StoreProfile>(() => {
     this.fiscalSettingsVersion(); // track local updates
     const tenant = this.currentTenantId();
-    const store = this.resolveStoreId(tenant, this.currentStoreId());
+    const store = this.resolveStoreId(tenant);
     const fiscal = this.loadLocalFiscalSettings(tenant, store);
 
     const liveProfile = this.firestoreTenantProfile();
     if (liveProfile && liveProfile.tenantId === tenant) {
-      return { ...liveProfile, storeId: liveProfile.storeId || store, ...fiscal };
+      return { ...liveProfile, storeId: store, ...fiscal };
     }
 
     const staticMatch = this.registeredStores.find(s => s.tenantId === tenant);
@@ -174,19 +176,25 @@ export class TenantContextService implements OnDestroy {
 
   constructor() {
     const initialTenant = this.currentTenantId();
+    const alignedStore = this.resolveStoreId(initialTenant);
+
+    // Self-heal any legacy 'store-1' value cached in localStorage on boot
+    this.currentStoreId.set(alignedStore);
+    this.writeStorage('active_tenant_id', initialTenant);
+    this.writeStorage('active_store_id', alignedStore);
+
     if (initialTenant) {
       this.subscribeToTenantProfile(initialTenant);
     }
   }
 
   /**
-   * Single source of truth for storeId resolution:
-   * explicit storeId -> built-in store profile -> 1-shop-per-tenant fallback (tenantId)
+   * 1-shop-per-tenant isolation: storeId is locked to normalized tenantId.
+   * Second optional parameter kept only for call-site compatibility.
    */
-  public resolveStoreId(tenantId: string, _explicitStoreId?: string | null): string {
-  const cleanTenant = tenantId.trim().toLowerCase();
-  return cleanTenant;
-}
+  public resolveStoreId(tenantId: string, _ignoredLegacyStoreId?: string): string {
+    return (tenantId || this.defaultStore.tenantId).trim().toLowerCase();
+  }
 
   private readStorage(key: string): string | null {
     return typeof window !== 'undefined' ? window.localStorage.getItem(key) : null;
@@ -225,43 +233,47 @@ export class TenantContextService implements OnDestroy {
     fhmPayloadFormat: 'json' | 'form';
   }): void {
     const tenant = this.currentTenantId();
-    const store = this.currentStoreId();
+    const store = this.resolveStoreId(tenant);
     this.writeStorage(`maranth_estiasi_fiscal_${tenant}_${store}`, JSON.stringify(settings));
     this.fiscalSettingsVersion.update((v) => v + 1);
   }
 
   private loadCachedProfile(): StoreProfile | null {
-  try {
-    const expectedTenant = this.readStorage('active_tenant_id');
-    const raw = this.readStorage('active_tenant_profile');
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as StoreProfile;
-    if (expectedTenant && parsed?.tenantId && parsed.tenantId !== expectedTenant) {
+    try {
+      const expectedTenant = this.readStorage('active_tenant_id')?.trim().toLowerCase();
+      const raw = this.readStorage('active_tenant_profile');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as StoreProfile;
+      if (expectedTenant && parsed?.tenantId && parsed.tenantId !== expectedTenant) {
+        return null;
+      }
+      if (parsed?.tenantId) {
+        parsed.storeId = parsed.tenantId.trim().toLowerCase();
+      }
+      return parsed;
+    } catch {
       return null;
     }
-    return parsed;
-  } catch {
-    return null;
   }
-}
 
   /**
    * Subscribes to /tenants/{tenantId} in maranth-hub Firestore for live Z-Report & receipt branding
    */
   public subscribeToTenantProfile(tenantId: string): void {
-    if (this.tenantDocUnsub && this.subscribedTenantId === tenantId) {
+    const cleanTenant = (tenantId || '').trim().toLowerCase();
+    if (this.tenantDocUnsub && this.subscribedTenantId === cleanTenant) {
       return;
     }
 
     this.teardownTenantSubscription();
-    if (!tenantId) return;
+    if (!cleanTenant) return;
 
     try {
       const db = getApps().length > 0 ? getFirestore(getApp()) : null;
       if (!db) return;
 
-      this.subscribedTenantId = tenantId;
-      const tenantRef = rawDoc(db, 'tenants', tenantId);
+      this.subscribedTenantId = cleanTenant;
+      const tenantRef = rawDoc(db, 'tenants', cleanTenant);
 
       this.tenantDocUnsub = rawOnSnapshot(
         tenantRef,
@@ -269,15 +281,15 @@ export class TenantContextService implements OnDestroy {
           if (!snap.exists()) return;
           this.ngZone.run(() => {
             const data = snap.data() as Record<string, any>;
-            const resolvedName = String(data['name'] || data['clientName'] || tenantId).trim();
-            const resolvedStoreId = this.resolveStoreId(tenantId, data['storeId']);
+            const resolvedName = String(data['name'] || data['clientName'] || cleanTenant).trim();
+            const resolvedStoreId = this.resolveStoreId(cleanTenant);
             const words = resolvedName.split(/\s+/).filter(Boolean);
             const badge = words.length >= 2
               ? `${words[0][0]}${words[1][0]}`.toUpperCase()
               : resolvedName.slice(0, 2).toUpperCase();
 
             const profile: StoreProfile = {
-              tenantId,
+              tenantId: cleanTenant,
               storeId: resolvedStoreId,
               name: resolvedName,
               badge,
@@ -288,7 +300,7 @@ export class TenantContextService implements OnDestroy {
               doy: String(data['doy'] || '').trim(),
               address: String(data['address'] || '').trim(),
               phone: String(data['phone'] || data['contactPhone'] || '').trim(),
-              isDemo: tenantId === 'coffee-shop-demo',
+              isDemo: cleanTenant === 'coffee-shop-demo',
               isActive: data['isActive'] !== false,
               subscription: data['subscription'] || undefined
             };
@@ -303,7 +315,7 @@ export class TenantContextService implements OnDestroy {
           });
         },
         (err: FirestoreError) => {
-          console.warn(`[TenantContextService] Could not stream /tenants/${tenantId}:`, err);
+          console.warn(`[TenantContextService] Could not stream /tenants/${cleanTenant}:`, err);
         }
       );
     } catch (err) {
@@ -324,11 +336,11 @@ export class TenantContextService implements OnDestroy {
   /**
    * Sets tenant and store context for both built-in stores and Dashboard-provisioned tenants
    */
-  public setTenantAndStore(tenantId: string, storeId?: string): void {
+  public setTenantAndStore(tenantId: string, _storeId?: string): void {
     const cleanTenant = tenantId.trim().toLowerCase();
     if (!cleanTenant) return;
 
-    const resolvedStoreId = this.resolveStoreId(cleanTenant, storeId);
+    const resolvedStoreId = this.resolveStoreId(cleanTenant);
     const changed = this.currentTenantId() !== cleanTenant;
 
     this.currentTenantId.set(cleanTenant);

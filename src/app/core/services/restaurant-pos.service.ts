@@ -164,10 +164,36 @@ public async confirmOpenVaultWithFloat(startingFloat: number): Promise<boolean> 
   this.isOpeningVault.set(true);
   try {
     const safeFloat = Math.max(0, this.roundCents(Number(startingFloat || 0)));
-    await this.openWaiterVault(safeFloat, emp);
+    const vault = await this.openVault(emp, {
+      startingFloat: safeFloat,
+      reuseExisting: false,
+    });
+
+    this.activeVaultSession.set(vault);
+    if (vault.status === 'OPEN') {
+      this.activeVaultSessions.update(list => [
+        vault,
+        ...list.filter(v => v.id !== vault.id && v.waiterId !== emp.id),
+      ]);
+      this.allVaultSessions.update(list => [
+        vault,
+        ...list.filter(v => v.id !== vault.id),
+      ]);
+    }
+
     this.openVaultModalRequested.set(false);
     this.vaultGuardMessage.set(null);
+    this.logAudit('VAULT_OPENED', `Άνοιγμα ταμείου (${emp.name}): €${safeFloat.toFixed(2)}`);
     return true;
+  } catch (err) {
+    if (err instanceof DuplicateActiveVaultError) {
+      this.vaultGuardMessage.set(
+        `Υπάρχει ήδη ενεργό ταμείο (${err.existingVaultId}) σε κατάσταση ${err.existingStatus}.`
+      );
+      this.openVaultModalRequested.set(true);
+      return false;
+    }
+    throw err;
   } finally {
     this.isOpeningVault.set(false);
   }
@@ -503,8 +529,9 @@ public readonly isOpeningVault = signal(false);
     await this.authShiftService.setLoggedInEmployee(emp);
 
     localStorage.setItem('current_employee', JSON.stringify(emp));
-    if (emp.tenantId) localStorage.setItem('active_tenant_id', emp.tenantId);
-    if (emp.storeId) localStorage.setItem('active_store_id', emp.storeId);
+    const scopedTenantId = (emp.tenantId || this.tenantContext.currentTenantId() || 'coffee-shop-demo').trim().toLowerCase();
+    localStorage.setItem('active_tenant_id', scopedTenantId);
+    localStorage.setItem('active_store_id', scopedTenantId);
 
     this.reconnectActiveStoreSync(emp);
     this.logAudit('CLOCK_IN', `Είσοδος στο σύστημα (${emp.name} - ${emp.role})`);
@@ -685,8 +712,7 @@ public readonly isOpeningVault = signal(false);
   }
 
   public async findExistingActiveVault(emp: Employee): Promise<WaiterVaultSession | null> {
-    const tenantId = emp.tenantId || this.getActiveTenantAndStore().tenantId;
-    const storeId = emp.storeId || this.getActiveTenantAndStore().storeId;
+    const { tenantId, storeId } = this.getActiveTenantAndStore();
 
     // 1. Check already-hydrated store signals first (matches tenant & store)
     const cached = [...this.activeVaultSessions(), ...this.allVaultSessions()].find((v) => {
@@ -1244,12 +1270,16 @@ public readonly isOpeningVault = signal(false);
     itemIdsToSettle: string[],
     method: 'CASH' | 'CARD'
   ): Promise<{ success: boolean; remainingTotal: number }> {
-    const currentEmp = this.currentEmployee();
-    if (!currentEmp) {
-      throw new Error('NO_ACTIVE_EMPLOYEE');
+    const table = this.tables().find(t => t.id === tableId);
+    const currentTotal = Number(table?.activeOrder?.grandTotal ?? table?.currentTotal ?? 0);
+
+    const targetVault = await this.requireOpenVaultOrPrompt();
+    if (!targetVault) {
+      return { success: false, remainingTotal: currentTotal };
     }
 
-    const targetVault = await this.resolveTargetVaultForCheckout(currentEmp);
+    const currentEmp = this.currentEmployee()!;
+
     return this.tableOrderService.settlePartialItems(
       tableId,
       itemIdsToSettle,
@@ -1264,8 +1294,40 @@ public readonly isOpeningVault = signal(false);
           sale.tableNumber
         );
         await this.issueAndPrintFiscalSale(sale);
-      }
+      },
+      { vaultId: targetVault.id, shiftLogId: targetVault.shiftLogId }
     );
+  }
+
+  public async requireOpenVaultOrPrompt(
+    targetWaiterVaultId?: string
+  ): Promise<WaiterVaultSession | null> {
+    const emp = this.currentEmployee();
+    if (!emp) {
+      alert('⚠️ Δεν υπάρχει συνδεδεμένος χρήστης. Παρακαλώ συνδεθείτε.');
+      this.logoutEmployee();
+      return null;
+    }
+
+    const guard = this.ensureOpenVaultForCheckout();
+    if (!guard.ok) {
+      this.requestOpenVaultModal(
+        guard.reason || 'Δεν υπάρχει ανοιχτό ταμείο. Ανοίξτε νέο ταμείο πριν τη χρέωση.'
+      );
+      return null;
+    }
+
+    try {
+      return await this.resolveTargetVaultForCheckout(emp, targetWaiterVaultId);
+    } catch (err: any) {
+      if (String(err?.message || '').includes('NO_OPEN_VAULT')) {
+        this.requestOpenVaultModal(
+          'Δεν υπάρχει ανοιχτό ταμείο. Ανοίξτε νέο ταμείο πριν τη χρέωση.'
+        );
+        return null;
+      }
+      throw err;
+    }
   }
 
   public async creditB2BInvoiceDrawer(
@@ -1279,18 +1341,11 @@ public readonly isOpeningVault = signal(false);
   }
 
   // 1b. Equal Split Amount Settlement (Connected directly to Vault, Sales & Table Balance)
- public async settleEqualSplitAmount(
+  public async settleEqualSplitAmount(
     tableId: string,
     amountToSettle: number,
     method: 'CASH' | 'CARD'
   ): Promise<{ success: boolean; remainingTotal: number }> {
-    const currentEmp = this.currentEmployee();
-    if (!currentEmp) {
-      alert('⚠️ Δεν υπάρχει συνδεδεμένος χρήστης. Παρακαλώ συνδεθείτε.');
-      this.logoutEmployee();
-      return { success: false, remainingTotal: 0 };
-    }
-
     const table = this.tables().find(t => t.id === tableId);
     const activeOrder = table?.activeOrder;
     if (!table || !activeOrder) {
@@ -1299,19 +1354,18 @@ public readonly isOpeningVault = signal(false);
 
     const currentTotal = Number(activeOrder.grandTotal ?? table.currentTotal ?? 0);
 
-    const guard = this.ensureOpenVaultForCheckout();
-    if (!guard.ok) {
-      this.requestOpenVaultModal(guard.reason);
+    const targetVault = await this.requireOpenVaultOrPrompt();
+    if (!targetVault) {
       return { success: false, remainingTotal: currentTotal };
     }
 
+    const currentEmp = this.currentEmployee()!;
     const settledAmount = this.roundCents(Math.min(currentTotal, Math.max(0, amountToSettle)));
     if (settledAmount <= 0) {
       return { success: false, remainingTotal: currentTotal };
     }
 
     const remainingTotal = this.roundCents(Math.max(0, currentTotal - settledAmount));
-    const targetVault = await this.resolveTargetVaultForCheckout(currentEmp);
     const { tenantId, storeId } = this.getActiveTenantAndStore();
     const nowIso = new Date().toISOString();
 
@@ -1339,7 +1393,7 @@ public readonly isOpeningVault = signal(false);
       id: `SALE-SPLIT-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       orderId: activeOrder.orderId || `ORDER-${Date.now()}`,
       tenantId: tenantId || currentEmp.tenantId,
-      storeId: storeId || currentEmp.storeId,
+      storeId: storeId,
       tableId: table.id,
       tableNumber: Number.isFinite(parsedTableNum) ? parsedTableNum : 0,
       waiterId: currentEmp.id,
@@ -1350,8 +1404,8 @@ public readonly isOpeningVault = signal(false);
       grandTotal: settledAmount,
       timestamp: nowIso,
       items: [],
-      ...(targetVault?.id ? { vaultId: targetVault.id } : {}),
-      ...(targetVault?.shiftLogId ? { shiftLogId: targetVault.shiftLogId } : {}),
+      ...(targetVault.id ? { vaultId: targetVault.id } : {}),
+      ...(targetVault.shiftLogId ? { shiftLogId: targetVault.shiftLogId } : {}),
       serviceType: isTakeaway ? 'TAKEAWAY' : 'DINE_IN',
       mydataInvoiceType: isTakeaway ? '11.1' : '11.2',
       mydataIncomeClassification: isTakeaway ? 'category1_1' : 'category1_3'
@@ -1409,7 +1463,8 @@ public readonly isOpeningVault = signal(false);
     } catch (err: any) {
       const msg = String(err?.message || '');
       if (msg.includes('NO_OPEN_VAULT')) {
-        this.requestOpenVaultModal('Δεν υπάρχει ανοιχτό ταμείο. Ανοίξτε νέο ταμείο πριν τη χρέωση.');      } else {
+        this.requestOpenVaultModal('Δεν υπάρχει ανοιχτό ταμείο. Ανοίξτε νέο ταμείο πριν τη χρέωση.');
+      } else {
         console.error('Error settling equal split share:', err);
       }
       return { success: false, remainingTotal: currentTotal };
@@ -1447,6 +1502,13 @@ public readonly isOpeningVault = signal(false);
     targetWaiterVaultId?: string
   ): Promise<void> {
     const currentEmp = this.currentEmployee();
+    console.warn('[CheckoutTrace]', {
+  tableId,
+  emp: this.currentEmployee()?.id,
+  tenantId: this.tenantContext.currentTenantId(),
+  vaults: this.activeVaultSessions().map(v => ({ id: v.id, status: v.status, tenantId: v.tenantId, waiterId: v.waiterId }))
+});
+
     if (!currentEmp) {
       alert('⚠️ Δεν υπάρχει συνδεδεμένος χρήστης. Παρακαλώ συνδεθείτε.');
       this.logoutEmployee();
@@ -1966,25 +2028,31 @@ const tableLabel = isTakeaway
     throw new Error('FIRESTORE_NOT_INITIALIZED');
   }
 
-  const { tenantId: activeTenant, storeId: activeStore } = this.getActiveTenantAndStore();
-  const tenantId = employee.tenantId || activeTenant;
-  const storeId = employee.storeId || activeStore;
+  const { tenantId: activeTenant } = this.getActiveTenantAndStore();
+  const scopedTenantId = (employee.tenantId || activeTenant || '').trim().toLowerCase();
+  const scopedStoreId = scopedTenantId; // 1-shop-per-tenant lock; ignore stale employee.storeId
   const waiterId = employee.id;
 
-  if (!tenantId || !storeId || !waiterId) {
+  if (!scopedTenantId || !scopedStoreId || !waiterId) {
     throw new Error('MISSING_VAULT_SCOPE');
   }
 
-  const lockKey = this.getVaultLockKey(tenantId, storeId, waiterId);
+  const lockKey = this.getVaultLockKey(scopedTenantId, scopedStoreId, waiterId);
   const inflight = this.openingVaultPromises.get(lockKey);
   if (inflight) {
     return inflight;
   }
 
-  const task = this.runOpenVaultTransaction(this.db, employee, tenantId, storeId, lockKey, options)
-    .finally(() => {
-      this.openingVaultPromises.delete(lockKey);
-    });
+  const task = this.runOpenVaultTransaction(
+    this.db,
+    employee,
+    scopedTenantId,
+    scopedStoreId,
+    lockKey,
+    options
+  ).finally(() => {
+    this.openingVaultPromises.delete(lockKey);
+  });
 
   this.openingVaultPromises.set(lockKey, task);
   return task;
@@ -2024,6 +2092,9 @@ private async runOpenVaultTransaction(
       }
     }
 
+    const scopedTenantId = (tenantId || '').trim().toLowerCase();
+    const scopedStoreId = scopedTenantId;
+
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     const vaultId = `VAULT-${employee.id}-${now}`;
@@ -2033,8 +2104,8 @@ private async runOpenVaultTransaction(
     const newVault: WaiterVaultSession = {
       id: vaultId,
       shiftLogId,
-      tenantId,
-      storeId,
+      tenantId: scopedTenantId,
+      storeId: scopedStoreId,
       waiterId: employee.id,
       waiterName: employee.name,
       status: 'OPEN',
@@ -2045,11 +2116,11 @@ private async runOpenVaultTransaction(
     };
 
     const vaultRef = doc(db, 'vaults', vaultId);
-    tx.set(vaultRef, newVault);
+    tx.set(vaultRef, cleanUndefined(newVault));
     tx.set(lockRef, {
       vaultId,
-      tenantId,
-      storeId,
+      tenantId: scopedTenantId,
+      storeId: scopedStoreId,
       waiterId: employee.id,
       status: 'OPEN',
       updatedAt: serverTimestamp()
@@ -2058,7 +2129,5 @@ private async runOpenVaultTransaction(
     return newVault;
   });
 }
-
-
 
 }
