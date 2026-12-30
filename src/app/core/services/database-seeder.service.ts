@@ -11,7 +11,7 @@ export class DatabaseSeederService {
   private db = inject(Firestore);
 
   private tenantId = 'coffee-shop-demo';
-  private storeId = 'store-1';
+  private storeId = this.tenantId;
 
   // --- CLIENT SEED DATA ---
 

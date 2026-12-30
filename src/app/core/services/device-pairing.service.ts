@@ -21,31 +21,13 @@ export class DevicePairingService {
 
   // 🛡️ Predefined license records stored as SHA-256 digests (NO PLAIN TEXT KEYS)
   private readonly predefinedLicenseHashes: Record<string, Omit<DeviceLicense, 'licenseHash'>> = {
-    // SHA-256 of "TK-1974"
-    '72a2e474ca60d6945a0b95c3298a44d03da0492cb46a9a7a0b3f8ffb737191fe': {
-      tenantId: 'tirane-kafe-1974',
-      storeId: 'store-2',
-      storeName: 'Tiranë Kafe 1974',
-      storeIcon: '☕',
-      city: 'Tiranë',
-      status: 'ACTIVE'
-    },
     // SHA-256 of "DEMO-01"
     '33b194f2ea0df2277c10b71e194868e7ec8a7e0892c9f5394be412c984dc7498': {
       tenantId: 'coffee-shop-demo',
-      storeId: 'store-1',
+      storeId: 'coffee-shop-demo',
       storeName: 'Demo Estiasi (Showcase)',
       storeIcon: '✨',
       city: 'Live Demo',
-      status: 'ACTIVE'
-    },
-    // SHA-256 of "BB-2026"
-    '23d46bf5ea167f2597405ba8629ea1568297ea4f954f9a0c84c1737f1e4c70d4': {
-      tenantId: 'beach-bar-test',
-      storeId: 'store-1',
-      storeName: 'Beach Bar Test',
-      storeIcon: '🏖️',
-      city: 'Athens',
       status: 'ACTIVE'
     }
   };

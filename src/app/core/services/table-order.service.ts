@@ -1,12 +1,13 @@
-import { Injectable, signal, computed, inject } from '@angular/core';
-import { Router } from '@angular/router';
-import { 
-  Firestore, 
-  collection, 
-  doc, 
-  setDoc, 
-  deleteDoc, 
-  onSnapshot, 
+// src/app/core/services/table-order.service.ts
+
+import { Injectable, signal, computed, inject, OnDestroy } from '@angular/core';
+import {
+  Firestore,
+  collection,
+  doc,
+  setDoc,
+  deleteDoc,
+  onSnapshot,
   query,
   where,
   Timestamp,
@@ -15,18 +16,18 @@ import {
 } from 'firebase/firestore';
 import { TenantContextService } from './tenant-context.service';
 
-import { 
-  Table, 
-  ActiveOrder, 
+import {
+  Table,
+  ActiveOrder,
   TableOrderItem,
-  ItemPreparationStatus, 
+  ItemPreparationStatus,
   TableReservationInfo,
-  Product, 
-  OrderModifier, 
-  SaleRecord, 
+  Product,
+  OrderModifier,
+  SaleRecord,
   ReadyNotification,
-  SelectedModifier,  
-  Employee 
+  SelectedModifier,
+  Employee
 } from '../modals';
 
 export interface CartItem {
@@ -36,23 +37,20 @@ export interface CartItem {
   quantity: number;
 }
 
-function normalizeKey(val?: string | null): string {
-  if (!val) return '';
-  return String(val).trim().toLowerCase().replace(/[\s_-]+/g, '');
-}
-
 function safeFirestorePayload(obj: any): any {
   if (obj === null || obj === undefined) return obj;
   if (typeof obj === 'number') return isNaN(obj) ? 0 : obj;
   if (typeof obj !== 'object') return obj;
-  
-  if (obj && typeof obj === 'object' && obj.constructor?.name === 'FieldValue') {
+
+  if (obj.constructor?.name === 'FieldValue' || obj instanceof Timestamp) {
     return obj;
   }
-  
-  if (Array.isArray(obj)) return obj.map(safeFirestorePayload).filter(v => v !== undefined);
-  
-  const copy: any = {};
+
+  if (Array.isArray(obj)) {
+    return obj.map(safeFirestorePayload).filter(v => v !== undefined);
+  }
+
+  const copy: Record<string, any> = {};
   for (const key of Object.keys(obj)) {
     const val = safeFirestorePayload(obj[key]);
     if (val !== undefined) {
@@ -62,43 +60,28 @@ function safeFirestorePayload(obj: any): any {
   return copy;
 }
 
-function cleanUndefined(obj: any): any {
-  if (obj === null || typeof obj !== 'object') return obj;
-  if (Array.isArray(obj)) return obj.map(cleanUndefined);
-  const copy: any = {};
-  for (const key of Object.keys(obj)) {
-    if (obj[key] !== undefined) {
-      copy[key] = cleanUndefined(obj[key]);
-    }
-  }
-  return copy;
-}
-
 @Injectable({
   providedIn: 'root'
 })
-export class TableOrderService {
-  private tenantContext = inject(TenantContextService);
-  private router = inject(Router);
+export class TableOrderService implements OnDestroy {
+  private readonly tenantContext = inject(TenantContextService);
   private db: Firestore | null = null;
   private activeTablesUnsub: Unsubscribe | null = null;
+  private subscribedScopeKey: string | null = null;
+  private isSeedingDefaults = false;
 
   public cartItems = signal<CartItem[]>([]);
-
-  // Signals
   public tables = signal<Table[]>([]);
   public activeOrders = signal<ActiveOrder[]>([]);
   public unreadReadyNotifications = signal<ReadyNotification[]>([]);
 
-  // Internal Tracking Maps
   private knownItemStatusMap = new Map<string, ItemPreparationStatus>();
   private isInitialTablesSync = true;
 
-  // Occupied Tables Computation
-  public occupiedTables = computed(() => 
+  public occupiedTables = computed(() =>
     this.tables().filter(t => {
       const hasActiveItems = Boolean(
-        t.activeOrder?.items && 
+        t.activeOrder?.items &&
         t.activeOrder.items.some(i => (i as any).status !== 'VOIDED')
       );
       const isMarkedOccupied = t.status === 'OCCUPIED' || t.status === 'BILL_PRINTED';
@@ -108,63 +91,160 @@ export class TableOrderService {
     })
   );
 
-  // Live Floor Revenue Computation
-  public totalLiveFloorRevenue = computed(() => 
-    this.tables().reduce((acc, t) => {
-      const items = t.activeOrder?.items || [];
-      const calculatedItemsTotal = items
-        .filter(i => (i as any).status !== 'VOIDED')
-        .reduce((sum, i) => {
-          const itemPrice = Number(i.finalItemPrice || (i as any).unitPrice || (i as any).price || 0);
-          const qty = Number(i.quantity || 1);
-          return sum + (itemPrice * qty);
-        }, 0);
+  public totalLiveFloorRevenue = computed(() =>
+    Number(
+      this.tables().reduce((acc, t) => {
+        if (t.status === 'FREE') return acc;
+        const items = t.activeOrder?.items || [];
+        const paidSoFar = Number((t.activeOrder as any)?.amountPaidSoFar || 0);
+        const { itemsGross, grandTotal } = this.computeOrderFinancials(items, paidSoFar);
 
-      const orderTotal = calculatedItemsTotal > 0 
-        ? calculatedItemsTotal 
-        : Number(t.activeOrder?.grandTotal || t.currentTotal || 0);
+        const recordedTotal = Number(t.activeOrder?.grandTotal ?? t.currentTotal ?? 0);
+        const effectiveTotal = itemsGross > 0
+          ? (paidSoFar > 0 ? grandTotal : (recordedTotal > 0 && recordedTotal < itemsGross ? recordedTotal : itemsGross))
+          : recordedTotal;
 
-      const hasItems = items.length > 0;
-      const isOccupied = t.status === 'OCCUPIED' || t.status === 'BILL_PRINTED' || hasItems || orderTotal > 0;
-
-      return acc + (isOccupied && t.status !== 'FREE' ? orderTotal : 0);
-    }, 0)
+        return acc + (effectiveTotal > 0 ? effectiveTotal : 0);
+      }, 0).toFixed(2)
+    )
   );
 
+  ngOnDestroy(): void {
+    this.stopFirestoreSync();
+  }
+
+  public stopFirestoreSync(): void {
+    if (this.activeTablesUnsub) {
+      this.activeTablesUnsub();
+      this.activeTablesUnsub = null;
+    }
+    this.subscribedScopeKey = null;
+  }
+
   public getActiveTenantAndStore(): { tenantId: string; storeId: string } {
+    const tenantId = this.tenantContext.currentTenantId();
+    const storeId = this.tenantContext.resolveStoreId(tenantId, this.tenantContext.currentStoreId());
+    return { tenantId, storeId };
+  }
+
+  public buildCanonicalTableId(storeId: string, identifier: string | number): string {
+    const raw = String(identifier).trim().toLowerCase();
+    if (raw === '99' || raw.includes('takeaway')) {
+      return `${storeId}_takeaway-counter`;
+    }
+    const safeSlug = raw
+      .replace(/[^a-z0-9α-ωάέήίόύώ]+/gi, '-')
+      .replace(/^-+|-+$/g, '') || Date.now().toString();
+    return `${storeId}_t${safeSlug}`;
+  }
+
+  private normalizeTableId(tableId: string, storeId: string): string {
+    if (tableId === 'takeaway-counter') {
+      return `${storeId}_takeaway-counter`;
+    }
+    return tableId;
+  }
+
+  private sortTables(list: Table[]): Table[] {
+    return [...list].sort((a, b) => {
+      const valA = String(a.number ?? a.tableNumber ?? '');
+      const valB = String(b.number ?? b.tableNumber ?? '');
+      return valA.localeCompare(valB, undefined, { numeric: true, sensitivity: 'base' });
+    });
+  }
+
+  private buildFallbackWaiter(tenantId: string, storeId: string): Employee {
     return {
-      tenantId: this.tenantContext.currentTenantId(),
-      storeId: this.tenantContext.currentStoreId()
+      id: 'EMP-SYSTEM',
+      name: 'Σερβιτόρος',
+      pin: '0000',
+      role: 'WAITER',
+      hourlyRate: 0,
+      isActive: true,
+      tenantId,
+      storeId
     };
+  }
+
+  private buildFreedTableRecord(
+    table: Partial<Table> | undefined,
+    tableId: string,
+    tenantId: string,
+    storeId: string
+  ): { firestorePayload: Record<string, any>; signalPayload: Table } {
+    const isTakeaway = tableId.endsWith('takeaway-counter') || table?.section === 'TAKEAWAY';
+    const tableIdentifier = table?.number ?? table?.tableNumber ?? (isTakeaway ? '99' : '1');
+    const seats = table?.seats || table?.capacity || (isTakeaway ? 1 : 4);
+
+    const firestorePayload = {
+      id: tableId,
+      number: tableIdentifier,
+      tableNumber: tableIdentifier,
+      name: table?.name || (isTakeaway ? '🛍️ Takeaway / Πακέτο' : `Τραπέζι ${tableIdentifier}`),
+      seats,
+      capacity: seats,
+      section: table?.section || (isTakeaway ? 'TAKEAWAY' : 'INDOOR'),
+      zone: table?.zone || (isTakeaway ? 'Takeaway' : 'Σάλα'),
+      tenantId: table?.tenantId || tenantId,
+      storeId: table?.storeId || storeId,
+      status: 'FREE' as const,
+      currentTotal: 0,
+      activeOrder: null,
+      activeOrderId: null,
+      waiterId: null,
+      waiterName: null,
+      assignedWaiterId: null,
+      assignedWaiterName: null,
+      reservation: null
+    };
+
+    const signalPayload: Table = {
+      ...(table as Table),
+      ...firestorePayload,
+      activeOrder: undefined,
+      activeOrderId: undefined,
+      waiterId: undefined,
+      waiterName: undefined,
+      assignedWaiterId: undefined,
+      assignedWaiterName: undefined,
+      reservation: undefined
+    };
+
+    return { firestorePayload, signalPayload };
   }
 
   public getInitialDefaultTables(tenantId: string, storeId: string): Table[] {
     return [
-      { id: `${storeId}_t1`, tenantId, storeId, number: '1', tableNumber: '1', seats: 4, section: 'INDOOR', zone: 'Σάλα', status: 'FREE', currentTotal: 0 },
-      { id: `${storeId}_t2`, tenantId, storeId, number: '2', tableNumber: '2', seats: 2, section: 'INDOOR', zone: 'Σάλα', status: 'FREE', currentTotal: 0 },
-      { id: `${storeId}_t3`, tenantId, storeId, number: '3', tableNumber: '3', seats: 6, section: 'INDOOR', zone: 'Σάλα', status: 'FREE', currentTotal: 0 },
-      { id: `${storeId}_t4`, tenantId, storeId, number: '4', tableNumber: '4', seats: 4, section: 'OUTDOOR', zone: 'Αυλή', status: 'FREE', currentTotal: 0 },
-      { id: `${storeId}_t5`, tenantId, storeId, number: '5', tableNumber: '5', seats: 4, section: 'OUTDOOR', zone: 'Αυλή', status: 'FREE', currentTotal: 0 },
-      { id: `${storeId}_t6`, tenantId, storeId, number: '6', tableNumber: '6', seats: 2, section: 'BAR', zone: 'Bar', status: 'FREE', currentTotal: 0 },
-      { id: `${storeId}_takeaway-counter`, tenantId, storeId, number: '99', tableNumber: '99', seats: 1, section: 'TAKEAWAY', zone: 'Takeaway', status: 'FREE', currentTotal: 0 }
+      { id: this.buildCanonicalTableId(storeId, '1'), tenantId, storeId, number: '1', tableNumber: '1', seats: 4, section: 'INDOOR', zone: 'Σάλα', status: 'FREE', currentTotal: 0 },
+      { id: this.buildCanonicalTableId(storeId, '2'), tenantId, storeId, number: '2', tableNumber: '2', seats: 2, section: 'INDOOR', zone: 'Σάλα', status: 'FREE', currentTotal: 0 },
+      { id: this.buildCanonicalTableId(storeId, '3'), tenantId, storeId, number: '3', tableNumber: '3', seats: 6, section: 'INDOOR', zone: 'Σάλα', status: 'FREE', currentTotal: 0 },
+      { id: this.buildCanonicalTableId(storeId, '4'), tenantId, storeId, number: '4', tableNumber: '4', seats: 4, section: 'OUTDOOR', zone: 'Αυλή', status: 'FREE', currentTotal: 0 },
+      { id: this.buildCanonicalTableId(storeId, '5'), tenantId, storeId, number: '5', tableNumber: '5', seats: 4, section: 'OUTDOOR', zone: 'Αυλή', status: 'FREE', currentTotal: 0 },
+      { id: this.buildCanonicalTableId(storeId, '6'), tenantId, storeId, number: '6', tableNumber: '6', seats: 2, section: 'BAR', zone: 'Bar', status: 'FREE', currentTotal: 0 },
+      { id: this.buildCanonicalTableId(storeId, '99'), tenantId, storeId, number: '99', tableNumber: '99', name: '🛍️ Takeaway / Πακέτο', seats: 1, section: 'TAKEAWAY', zone: 'Takeaway', status: 'FREE', currentTotal: 0 }
     ];
   }
 
   /**
-   * Initializes real-time sync with STRICT server-side Firestore query constraints
+   * Initializes real-time sync with strict server-side Firestore query constraints
+   * and idempotent scope protection.
    */
   public initFirestoreSync(dbInstance: Firestore | null, getCurrentEmployeeFn: () => Employee | null): void {
     if (!dbInstance) return;
     this.db = dbInstance;
 
-    if (this.activeTablesUnsub) {
-      this.activeTablesUnsub();
-      this.activeTablesUnsub = null;
+    const { tenantId, storeId } = this.getActiveTenantAndStore();
+    const scopeKey = `${tenantId}::${storeId}`;
+
+    if (this.activeTablesUnsub && this.subscribedScopeKey === scopeKey) {
+      return;
     }
 
-    const { tenantId, storeId } = this.getActiveTenantAndStore();
+    this.stopFirestoreSync();
+    this.subscribedScopeKey = scopeKey;
+    this.isInitialTablesSync = true;
+    this.knownItemStatusMap.clear();
 
-    // STRICT SERVER-SIDE QUERY: Only fetch tables belonging to this tenant and store
     const tablesQuery = query(
       collection(this.db, 'tables'),
       where('tenantId', '==', tenantId),
@@ -181,14 +261,14 @@ export class TableOrderService {
         const tableId = docSnap.id;
 
         const hasActiveOrderItems = Boolean(
-          rawTable.activeOrder?.items && 
-          rawTable.activeOrder.items.length > 0
+          rawTable.activeOrder?.items &&
+          rawTable.activeOrder.items.some((i: any) => i.status !== 'VOIDED')
         );
         const hasPositiveTotal = Number(rawTable.currentTotal || rawTable.activeOrder?.grandTotal || 0) > 0;
         const isExplicitlyFree = rawTable.status === 'FREE' && !hasActiveOrderItems && !hasPositiveTotal;
 
-        const activeStatus = isExplicitlyFree 
-          ? 'FREE' 
+        const activeStatus = isExplicitlyFree
+          ? 'FREE'
           : (rawTable.status === 'BILL_PRINTED' ? 'BILL_PRINTED' : (rawTable.status === 'RESERVED' ? 'RESERVED' : 'OCCUPIED'));
 
         const t: Table = {
@@ -215,14 +295,14 @@ export class TableOrderService {
           extractedActiveOrders.push(t.activeOrder);
         }
 
-        if (rawTable.activeOrder && rawTable.activeOrder.items) {
+        if (rawTable.activeOrder?.items) {
           for (const item of rawTable.activeOrder.items) {
             const prevStatus = this.knownItemStatusMap.get(item.id);
             this.knownItemStatusMap.set(item.id, item.status);
 
             if (!this.isInitialTablesSync && prevStatus && prevStatus !== 'SERVED' && item.status === 'SERVED') {
               newlyServedItems.push({
-                tableId: rawTable.id,
+                tableId,
                 tableNumber: rawTable.number ?? rawTable.tableNumber ?? 0,
                 zone: rawTable.zone || rawTable.section || 'Σάλα',
                 itemSummary: `${item.quantity}x ${item.productName || item.name || 'Προϊόν'}`
@@ -232,31 +312,25 @@ export class TableOrderService {
         }
       });
 
-      // 🛡️ AFTER loop completes: Check if this store has 0 tables in Firestore
-      if (tableList.length === 0 && this.db) {
+      // Soft-provision default table group only when server confirms 0 tables exist for this shop
+      if (tableList.length === 0 && this.db && !this.isSeedingDefaults && !snap.metadata.fromCache) {
+        this.isSeedingDefaults = true;
         const defaultTables = this.getInitialDefaultTables(tenantId, storeId);
-        
-        // 1. Immediately display the local default tables in the signal
         this.tables.set(defaultTables);
 
-        // 2. Commit all documents in parallel
         try {
           await Promise.all(
-            defaultTables.map(tbl => 
+            defaultTables.map(tbl =>
               setDoc(doc(this.db!, 'tables', tbl.id), safeFirestorePayload(tbl), { merge: true })
             )
           );
         } catch (err) {
           console.error('[TableOrderService] Error seeding default tables:', err);
+        } finally {
+          this.isSeedingDefaults = false;
         }
-      } else {
-        tableList.sort((a, b) => {
-          const valA = String(a.number ?? a.tableNumber ?? '');
-          const valB = String(b.number ?? b.tableNumber ?? '');
-          return valA.localeCompare(valB, undefined, { numeric: true, sensitivity: 'base' });
-        });
-
-        this.tables.set(tableList);
+      } else if (tableList.length > 0) {
+        this.tables.set(this.sortTables(tableList));
       }
 
       this.activeOrders.set(extractedActiveOrders);
@@ -298,46 +372,45 @@ export class TableOrderService {
     );
   }
 
-  // Add Table
   public addTable(data: { number: string | number; seats?: number; section?: string; zone?: string }): { success: boolean; message: string; table?: Table } {
     const identifier = String(data.number ?? '').trim();
     if (!identifier) {
       return { success: false, message: 'Παρακαλώ εισάγετε όνομα ή αριθμό τραπεζιού (π.χ. 1, A1, B2).' };
     }
 
-    const existing = this.tables().find(t => 
-      (String(t.number).toLowerCase() === identifier.toLowerCase() || 
-       String(t.tableNumber).toLowerCase() === identifier.toLowerCase()) && 
-      t.id !== 'takeaway-counter'
+    const { tenantId, storeId } = this.getActiveTenantAndStore();
+    const canonicalId = this.buildCanonicalTableId(storeId, identifier);
+
+    const existing = this.tables().find(t =>
+      (t.id === canonicalId ||
+       String(t.number).toLowerCase() === identifier.toLowerCase() ||
+       String(t.tableNumber).toLowerCase() === identifier.toLowerCase()) &&
+      !t.id.endsWith('takeaway-counter')
     );
-    
+
     if (existing) {
       return { success: false, message: `Υπάρχει ήδη τραπέζι με αριθμό/όνομα "${identifier}"!` };
     }
 
-    const { tenantId, storeId } = this.getActiveTenantAndStore();
+    const seats = Number(data.seats) || 4;
+    const section = (data.section || 'INDOOR') as any;
 
     const newTable: Table = {
-      id: `t_${storeId}_${Date.now()}`,
+      id: canonicalId,
       tenantId,
       storeId,
       number: identifier as any,
       tableNumber: identifier as any,
       name: `Τραπέζι ${identifier}`,
-      seats: Number(data.seats) || 4,
-      capacity: Number(data.seats) || 4,
-      section: (data.section || 'INDOOR') as any,
-      zone: data.zone || (data.section === 'OUTDOOR' ? 'Αυλή' : data.section === 'BAR' ? 'Bar' : 'Σάλα'),
+      seats,
+      capacity: seats,
+      section,
+      zone: data.zone || (section === 'OUTDOOR' ? 'Αυλή' : section === 'BAR' ? 'Bar' : 'Σάλα'),
       status: 'FREE',
       currentTotal: 0
     };
 
-    const updated = [...this.tables(), newTable].sort((a, b) => {
-      const valA = String(a.number ?? a.tableNumber ?? '');
-      const valB = String(b.number ?? b.tableNumber ?? '');
-      return valA.localeCompare(valB, undefined, { numeric: true, sensitivity: 'base' });
-    });
-    this.tables.set(updated);
+    this.tables.set(this.sortTables([...this.tables(), newTable]));
 
     if (this.db) {
       setDoc(doc(this.db, 'tables', newTable.id), safeFirestorePayload(newTable)).catch(err => console.error(err));
@@ -359,12 +432,11 @@ export class TableOrderService {
       number: num,
       tableNumber: num,
       name: data.name || `Τραπέζι ${num}`,
-      seats: seats,
+      seats,
       capacity: seats
     };
 
-    const updatedList = this.tables().map(t => t.id === existing.id ? updatedTable : t);
-    this.tables.set(updatedList);
+    this.tables.update(list => list.map(t => t.id === existing.id ? updatedTable : t));
 
     if (this.db) {
       setDoc(doc(this.db, 'tables', existing.id), safeFirestorePayload(updatedTable), { merge: true }).catch(err => console.error(err));
@@ -379,8 +451,7 @@ export class TableOrderService {
       return { success: false, message: 'Δεν μπορείτε να διαγράψετε τραπέζι με ενεργή παραγγελία!' };
     }
 
-    const updated = this.tables().filter(t => t.id !== target.id);
-    this.tables.set(updated);
+    this.tables.update(list => list.filter(t => t.id !== target.id));
 
     if (this.db) {
       deleteDoc(doc(this.db, 'tables', target.id)).catch(err => console.error(err));
@@ -389,23 +460,53 @@ export class TableOrderService {
     return { success: true, message: 'Το τραπέζι διαγράφηκε επιτυχώς.' };
   }
 
-  // --- ORDER MANAGEMENT ---
+  public computeOrderFinancials(items: TableOrderItem[], amountPaidSoFar = 0): {
+    itemsGross: number;
+    grandTotal: number;
+    subtotalNet: number;
+    totalTax: number;
+  } {
+    const activeItems = (items || []).filter(i => i.status !== 'VOIDED');
+    let itemsGross = 0;
+    let rawNet = 0;
 
+    for (const item of activeItems) {
+      const unitGross = Number(item.finalItemPrice ?? item.unitPrice ?? 0);
+      const qty = Number(item.quantity || 1);
+      const rate = Number(item.taxRate ?? 13);
+      const lineGross = unitGross * qty;
+      itemsGross += lineGross;
+      rawNet += lineGross / (1 + rate / 100);
+    }
+
+    itemsGross = Number(itemsGross.toFixed(2));
+    const paid = Math.max(0, Number(amountPaidSoFar || 0));
+    const grandTotal = Number(Math.max(0, itemsGross - paid).toFixed(2));
+
+    const ratio = itemsGross > 0 ? grandTotal / itemsGross : 0;
+    const subtotalNet = Number((rawNet * ratio).toFixed(2));
+    const totalTax = Number((grandTotal - subtotalNet).toFixed(2));
+
+    return { itemsGross, grandTotal, subtotalNet, totalTax };
+  }
+
+  // --- ORDER MANAGEMENT ---
   public addOrderItemToTable(
-    tableId: string, 
-    product: Product, 
-    modifiers: OrderModifier[] = [], 
-    notes: string = '', 
+    tableId: string,
+    product: Product,
+    modifiers: OrderModifier[] = [],
+    notes: string = '',
     waiter?: Employee | null
   ): void {
     const { tenantId, storeId } = this.getActiveTenantAndStore();
+    const resolvedTableId = this.normalizeTableId(tableId, storeId);
 
-    let table = this.tables().find(t => t.id === tableId);
-    const isVirtualTakeaway = !table && (tableId === 'takeaway-counter' || tableId.endsWith('takeaway-counter'));
+    let table = this.tables().find(t => t.id === resolvedTableId);
+    const isVirtualTakeaway = !table && resolvedTableId.endsWith('takeaway-counter');
 
     if (isVirtualTakeaway) {
       table = {
-        id: tableId,
+        id: resolvedTableId,
         tenantId,
         storeId,
         number: '99',
@@ -421,7 +522,7 @@ export class TableOrderService {
     }
 
     if (!table) {
-      console.error('[TableOrderService] Table not found for tableId:', tableId);
+      console.error('[TableOrderService] Table not found for tableId:', resolvedTableId);
       return;
     }
 
@@ -430,18 +531,7 @@ export class TableOrderService {
     const extraCost = actualModifiers.reduce((acc: number, m: any) => acc + (Number(m.priceExtra || m.price) || 0), 0);
     const finalPrice = Number((pPrice + extraCost).toFixed(2));
 
-    const fallbackWaiter: Employee = {
-      id: 'EMP-SYSTEM',
-      name: 'Σερβιτόρος',
-      pin: '0000',
-      role: 'WAITER',
-      hourlyRate: 0,
-      isActive: true,
-      tenantId,
-      storeId
-    };
-
-    const activeWaiter = waiter || fallbackWaiter;
+    const activeWaiter = waiter || this.buildFallbackWaiter(tenantId, storeId);
 
     const existingOrder = table.activeOrder || {
       orderId: `ORD-${Date.now()}`,
@@ -453,7 +543,6 @@ export class TableOrderService {
     };
 
     const currentItems = [...(existingOrder.items || [])];
-
     const getModKey = (mods: OrderModifier[] = []) =>
       mods.map(m => String(m.optionId || m.id || m.name || m.optionName || '')).sort().join('|');
 
@@ -472,11 +561,9 @@ export class TableOrderService {
     if (existingIndex > -1) {
       const existing = currentItems[existingIndex];
       const newQty = Number(existing.quantity || 1) + 1;
-      const updatedExisting: TableOrderItem = {
-        ...existing,
-        quantity: newQty
-      };
-      updatedItems = currentItems.map((item, idx) => idx === existingIndex ? updatedExisting : item);
+      updatedItems = currentItems.map((item, idx) =>
+        idx === existingIndex ? { ...existing, quantity: newQty } : item
+      );
     } else {
       const newItem: TableOrderItem = {
         id: `ITEM-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
@@ -498,10 +585,8 @@ export class TableOrderService {
       updatedItems = [...currentItems, newItem];
     }
 
-    const activeItems = updatedItems.filter(i => i.status !== 'VOIDED');
-    const grandTotal = Number(activeItems.reduce((acc, i) => acc + (Number(i.finalItemPrice) * Number(i.quantity)), 0).toFixed(2));
-    const subtotalNet = Number((grandTotal / 1.13).toFixed(2));
-    const totalTax = Number((grandTotal - subtotalNet).toFixed(2));
+    const paidSoFar = Number((existingOrder as any).amountPaidSoFar || 0);
+    const { grandTotal, subtotalNet, totalTax } = this.computeOrderFinancials(updatedItems, paidSoFar);
 
     const updatedT: Table = {
       ...table,
@@ -515,20 +600,56 @@ export class TableOrderService {
     };
 
     const existsInList = this.tables().some(t => t.id === table!.id);
-    const updatedTables = existsInList
-      ? this.tables().map(t => t.id === table!.id ? updatedT : t)
-      : [...this.tables(), updatedT];
-
-    this.tables.set(updatedTables);
+    this.tables.update(list =>
+      existsInList ? list.map(t => t.id === table!.id ? updatedT : t) : [...list, updatedT]
+    );
 
     if (this.db) {
-      setDoc(doc(this.db, 'tables', table.id), safeFirestorePayload(updatedT))
+      const payload = safeFirestorePayload(updatedT);
+      setDoc(doc(this.db, 'tables', table.id), payload, { merge: true })
         .catch(err => console.error('Firebase Save Error in addOrderItemToTable:', err));
     }
   }
 
+  private async commitUpdatedTableItems(table: Table, updatedItems: TableOrderItem[]): Promise<void> {
+    if (!table.activeOrder) return;
+
+    const activeItems = updatedItems.filter(i => i.status !== 'VOIDED');
+    const paidSoFar = Number((table.activeOrder as any)?.amountPaidSoFar || 0);
+
+    if (activeItems.length === 0 && paidSoFar <= 0) {
+      await this.clearTableWithoutSale(table.id);
+      return;
+    }
+
+    const { grandTotal, subtotalNet, totalTax } = this.computeOrderFinancials(updatedItems, paidSoFar);
+    const updatedTable: Table = {
+      ...table,
+      currentTotal: grandTotal,
+      activeOrder: {
+        ...table.activeOrder,
+        items: updatedItems,
+        subtotalNet,
+        totalTax,
+        grandTotal
+      }
+    };
+
+    this.tables.update(list => list.map(t => t.id === table.id ? updatedTable : t));
+
+    if (this.db) {
+      try {
+        await setDoc(doc(this.db, 'tables', table.id), safeFirestorePayload(updatedTable));
+      } catch (e) {
+        console.error('[TableOrderService] Failed to save updated items:', e);
+      }
+    }
+  }
+
   public async updateTableOrderItemQuantity(tableId: string, itemId: string, delta: number): Promise<void> {
-    const table = this.tables().find(t => t.id === tableId);
+    const { storeId } = this.getActiveTenantAndStore();
+    const resolvedId = this.normalizeTableId(tableId, storeId);
+    const table = this.tables().find(t => t.id === resolvedId);
     if (!table || !table.activeOrder) return;
 
     const existingItems = table.activeOrder.items;
@@ -536,129 +657,63 @@ export class TableOrderService {
     if (!targetItem) return;
 
     const newQty = Number(targetItem.quantity) + delta;
-
     let updatedItems: TableOrderItem[];
+
     if (newQty <= 0) {
-      if (targetItem.status === 'PENDING') {
-        updatedItems = existingItems.filter(i => i.id !== itemId);
-      } else {
-        updatedItems = existingItems.map(i => i.id === itemId ? { ...i, status: 'VOIDED' as ItemPreparationStatus } : i);
-      }
+      updatedItems = targetItem.status === 'PENDING'
+        ? existingItems.filter(i => i.id !== itemId)
+        : existingItems.map(i => i.id === itemId ? { ...i, status: 'VOIDED' as ItemPreparationStatus } : i);
     } else {
       updatedItems = existingItems.map(i => i.id === itemId ? { ...i, quantity: newQty } : i);
     }
 
-    const activeItems = updatedItems.filter(i => i.status !== 'VOIDED');
-    const grandTotal = Number(activeItems.reduce((acc, i) => acc + (Number(i.finalItemPrice) * Number(i.quantity)), 0).toFixed(2));
-    const subtotalNet = Number((grandTotal / 1.13).toFixed(2));
-    const totalTax = Number((grandTotal - subtotalNet).toFixed(2));
-
-    const updatedTable: Table = {
-      ...table,
-      currentTotal: grandTotal,
-      activeOrder: {
-        ...table.activeOrder,
-        items: updatedItems,
-        subtotalNet,
-        totalTax,
-        grandTotal
-      }
-    };
-
-    const updatedTables = this.tables().map(t => t.id === table.id ? updatedTable : t);
-    this.tables.set(updatedTables);
-
-    if (this.db) {
-      try {
-        await setDoc(doc(this.db, 'tables', table.id), safeFirestorePayload(updatedTable));
-      } catch (e) { console.error('Save Error updateTableOrderItemQuantity:', e); }
-    }
+    await this.commitUpdatedTableItems(table, updatedItems);
   }
 
-  public removeOrderItem(tableId: string, itemId: string): void {
-    const table = this.tables().find(t => t.id === tableId);
+  public async removeOrderItem(tableId: string, itemId: string): Promise<void> {
+    const { storeId } = this.getActiveTenantAndStore();
+    const resolvedId = this.normalizeTableId(tableId, storeId);
+    const table = this.tables().find(t => t.id === resolvedId);
     if (!table || !table.activeOrder) return;
 
     const updatedItems = table.activeOrder.items.filter(item => item.id !== itemId);
-    const activeItems = updatedItems.filter(i => i.status !== 'VOIDED');
-    const grandTotal = Number(activeItems.reduce((acc, i) => acc + (Number(i.finalItemPrice) * Number(i.quantity)), 0).toFixed(2));
-    const subtotalNet = Number((grandTotal / 1.13).toFixed(2));
-    const totalTax = Number((grandTotal - subtotalNet).toFixed(2));
-
-    const updatedTable: Table = {
-      ...table,
-      currentTotal: grandTotal,
-      activeOrder: {
-        ...table.activeOrder,
-        items: updatedItems,
-        subtotalNet,
-        totalTax,
-        grandTotal
-      }
-    };
-
-    const updatedTables = this.tables().map(t => t.id === table.id ? updatedTable : t);
-    this.tables.set(updatedTables);
-
-    if (this.db) {
-      setDoc(doc(this.db, 'tables', table.id), safeFirestorePayload(updatedTable)).catch(e => console.error(e));
-    }
+    await this.commitUpdatedTableItems(table, updatedItems);
   }
 
-  public async voidTableOrderItem(tableId: string, itemId: string, reason: string = 'Ακύρωση από σερβιτόρο'): Promise<void> {
-    const table = this.tables().find(t => t.id === tableId);
+  public async voidTableOrderItem(tableId: string, itemId: string, _reason: string = 'Ακύρωση από σερβιτόρο'): Promise<void> {
+    const { storeId } = this.getActiveTenantAndStore();
+    const resolvedId = this.normalizeTableId(tableId, storeId);
+    const table = this.tables().find(t => t.id === resolvedId);
     if (!table || !table.activeOrder) return;
 
     const targetItem = table.activeOrder.items.find(i => i.id === itemId);
     if (!targetItem) return;
 
-    let updatedItems: TableOrderItem[];
-    if (targetItem.status === 'PENDING') {
-      updatedItems = table.activeOrder.items.filter(i => i.id !== itemId);
-    } else {
-      updatedItems = table.activeOrder.items.map(i => 
-        i.id === itemId ? { ...i, status: 'VOIDED' as ItemPreparationStatus } : i
-      );
-    }
+    const updatedItems = targetItem.status === 'PENDING'
+      ? table.activeOrder.items.filter(i => i.id !== itemId)
+      : table.activeOrder.items.map(i =>
+          i.id === itemId ? { ...i, status: 'VOIDED' as ItemPreparationStatus } : i
+        );
 
-    const activeItems = updatedItems.filter(i => i.status !== 'VOIDED');
-    const grandTotal = Number(activeItems.reduce((acc, i) => acc + (Number(i.finalItemPrice) * Number(i.quantity)), 0).toFixed(2));
-    const subtotalNet = Number((grandTotal / 1.13).toFixed(2));
-    const totalTax = Number((grandTotal - subtotalNet).toFixed(2));
-
-    const updatedTable: Table = {
-      ...table,
-      currentTotal: grandTotal,
-      activeOrder: {
-        ...table.activeOrder,
-        items: updatedItems,
-        subtotalNet,
-        totalTax,
-        grandTotal
-      }
-    };
-
-    const updatedTables = this.tables().map(t => t.id === table.id ? updatedTable : t);
-    this.tables.set(updatedTables);
-
-    if (this.db) {
-      try {
-        await setDoc(doc(this.db, 'tables', table.id), safeFirestorePayload(updatedTable));
-      } catch (e) { console.error('Save Error voidTableOrderItem:', e); }
-    }
+    await this.commitUpdatedTableItems(table, updatedItems);
   }
 
   public sendOrderToKitchen(tableId: string): void {
-    const table = this.tables().find(t => t.id === tableId);
+    const { storeId } = this.getActiveTenantAndStore();
+    const resolvedId = this.normalizeTableId(tableId, storeId);
+    const table = this.tables().find(t => t.id === resolvedId);
     if (!table || !table.activeOrder) return;
 
-    const updatedItems = table.activeOrder.items.map(i => 
+    const updatedItems = table.activeOrder.items.map(i =>
       i.status === 'PENDING' ? { ...i, status: 'SENT_TO_KITCHEN' as const } : i
     );
 
-    const updatedT: Table = { ...table, status: 'OCCUPIED', activeOrder: { ...table.activeOrder, items: updatedItems } };
-    const updatedTables = this.tables().map(t => t.id === table.id ? updatedT : t);
-    this.tables.set(updatedTables);
+    const updatedT: Table = {
+      ...table,
+      status: 'OCCUPIED',
+      activeOrder: { ...table.activeOrder, items: updatedItems }
+    };
+    this.tables.update(list => list.map(t => t.id === table.id ? updatedT : t));
 
     if (this.db) {
       setDoc(doc(this.db, 'tables', table.id), safeFirestorePayload(updatedT)).catch(e => console.error(e));
@@ -681,32 +736,33 @@ export class TableOrderService {
       }
     };
 
-    const updatedTables = this.tables().map(t => t.id === targetTable.id ? updatedTable : t);
-    this.tables.set(updatedTables);
+    this.tables.update(list => list.map(t => t.id === targetTable.id ? updatedTable : t));
 
     if (this.db) {
       try {
         await setDoc(doc(this.db, 'tables', targetTable.id), safeFirestorePayload(updatedTable), { merge: true });
-      } catch (e) { console.error(e); }
+      } catch (e) {
+        console.error(e);
+      }
     }
   }
 
   public bumpOrderItemStatus(tableId: string, itemId: string): void {
-    const table = this.tables().find(t => t.id === tableId);
+    const { storeId } = this.getActiveTenantAndStore();
+    const resolvedId = this.normalizeTableId(tableId, storeId);
+    const table = this.tables().find(t => t.id === resolvedId);
     if (!table || !table.activeOrder) return;
 
     const updatedItems = table.activeOrder.items.map(item => {
       if (item.id === itemId) {
-        let nextStatus: ItemPreparationStatus = 'PREPARING';
-        if (item.status === 'PREPARING') nextStatus = 'SERVED';
+        const nextStatus: ItemPreparationStatus = item.status === 'PREPARING' ? 'SERVED' : 'PREPARING';
         return { ...item, status: nextStatus };
       }
       return item;
     });
 
     const updatedT: Table = { ...table, activeOrder: { ...table.activeOrder, items: updatedItems } };
-    const updatedTables = this.tables().map(t => t.id === table.id ? updatedT : t);
-    this.tables.set(updatedTables);
+    this.tables.update(list => list.map(t => t.id === table.id ? updatedT : t));
 
     if (this.db) {
       setDoc(doc(this.db, 'tables', table.id), safeFirestorePayload(updatedT)).catch(e => console.error(e));
@@ -714,12 +770,13 @@ export class TableOrderService {
   }
 
   public async markTableBillPrinted(tableId: string): Promise<void> {
-    const table = this.tables().find(t => t.id === tableId);
+    const { storeId } = this.getActiveTenantAndStore();
+    const resolvedId = this.normalizeTableId(tableId, storeId);
+    const table = this.tables().find(t => t.id === resolvedId);
     if (!table) return;
 
     const updatedT: Table = { ...table, status: 'BILL_PRINTED' };
-    const updated = this.tables().map(t => t.id === table.id ? updatedT : t);
-    this.tables.set(updated);
+    this.tables.update(list => list.map(t => t.id === table.id ? updatedT : t));
 
     if (this.db) {
       try {
@@ -727,36 +784,44 @@ export class TableOrderService {
           status: 'BILL_PRINTED',
           updatedAt: Timestamp.now()
         }, { merge: true });
-      } catch (e) { console.error(e); }
+      } catch (e) {
+        console.error(e);
+      }
     }
   }
 
+  private resolveTableNumber(tableId: string, rawNumber: unknown): number {
+    const idMatch = String(tableId || '').match(/_t(\d+)$/i)?.[1];
+    if (String(rawNumber ?? '').trim() === '99' || String(tableId || '').endsWith('takeaway-counter')) {
+      return 99;
+    }
+    const leadingMatch = String(rawNumber ?? '').match(/^\s*(\d+)/)?.[1];
+    const parsed = Number(leadingMatch ?? idMatch ?? NaN);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+
   public async settleTablePayment(
-    tableId: string, 
-    paymentMethod: 'CASH' | 'CARD' | 'DEBT', 
-    currentEmp: Employee | null, 
-    onPaymentSuccessFn?: (saleRecord: SaleRecord) => void | Promise<void>
+    tableId: string,
+    paymentMethod: 'CASH' | 'CARD',
+    currentEmp: Employee | null,
+    onPaymentSuccessFn?: (saleRecord: SaleRecord) => void | Promise<void>,
+    vaultMeta?: { vaultId?: string; shiftLogId?: string }
   ): Promise<void> {
     if (!this.db) return;
 
     const { tenantId, storeId } = this.getActiveTenantAndStore();
-    const fallbackWaiter: Employee = {
-      id: 'EMP-SYSTEM',
-      name: 'Σερβιτόρος',
-      pin: '0000',
-      role: 'WAITER',
-      hourlyRate: 0,
-      isActive: true,
-      tenantId,
-      storeId
-    };
-    const waiter = currentEmp || fallbackWaiter;
+    const resolvedId = this.normalizeTableId(tableId, storeId);
+    const waiter = currentEmp || this.buildFallbackWaiter(tenantId, storeId);
 
-    const tableRef = doc(this.db, 'tables', tableId);
+    const tableRef = doc(this.db, 'tables', resolvedId);
     let finalizedSaleRecord: SaleRecord | null = null;
+    let freedSignalTable: Table | null = null;
+
+    if (!vaultMeta?.vaultId) {
+  throw new Error('NO_OPEN_VAULT: Missing vaultMeta.vaultId for table settlement.');
+}
 
     try {
-      // 🛡️ ATOMIC TRANSACTION: Locks table and verifies it hasn't been closed by another terminal
       await runTransaction(this.db, async (transaction) => {
         const tableSnap = await transaction.get(tableRef);
 
@@ -766,102 +831,94 @@ export class TableOrderService {
 
         const tableData = tableSnap.data() as Table;
 
-        // Check 1: Already closed by another terminal?
         if (tableData.status === 'FREE' || !tableData.activeOrder) {
           throw new Error('ALREADY_SETTLED');
         }
 
-        // Check 2: Unsent kitchen items?
         const activeItems = tableData.activeOrder.items || [];
         const unsentItems = activeItems.filter(item => item.status === 'PENDING');
         if (unsentItems.length > 0) {
           throw new Error('UNSENT_ITEMS');
         }
 
-        const grandTotal = Number(tableData.activeOrder.grandTotal || tableData.currentTotal || 0);
+        const paidSoFar = Number((tableData.activeOrder as any)?.amountPaidSoFar || 0);
+        const calc = this.computeOrderFinancials(activeItems, paidSoFar);
+        const grandTotal = Number(
+          (tableData.activeOrder.grandTotal ?? tableData.currentTotal ?? calc.grandTotal).toFixed(2)
+        );
+        const scopedTenantId = (tenantId || storeId || '').trim();
         const tableIdentifier = tableData.number ?? tableData.tableNumber ?? '1';
         const fiscalMeta = this.resolveMyDataFiscalClassification(tableData);
 
-        // Prepare immutable sale record with guaranteed active tenantId & storeId
         finalizedSaleRecord = {
           id: `SALE-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-          tenantId: tenantId || tableData.tenantId || waiter.tenantId,
-          storeId: storeId || tableData.storeId || waiter.storeId,
+          tenantId: scopedTenantId,
+          storeId: scopedTenantId,
           orderId: tableData.activeOrder.orderId || `ORD-${Date.now()}`,
-          tableId: tableData.id,
-          tableNumber: Number(tableIdentifier) || 0,
+          tableId: resolvedId,
+          tableNumber: this.resolveTableNumber(resolvedId, tableIdentifier),
           waiterId: waiter.id,
           waiterName: waiter.name,
           paymentMethod,
           items: activeItems,
-          subtotalNet: Number((tableData.activeOrder.subtotalNet || (grandTotal / 1.13)).toFixed(2)),
-          totalTax: Number((tableData.activeOrder.totalTax || (grandTotal - (grandTotal / 1.13))).toFixed(2)),
+          subtotalNet: calc.subtotalNet,
+          totalTax: calc.totalTax,
           grandTotal,
           timestamp: new Date().toISOString(),
+          ...(vaultMeta?.vaultId ? { vaultId: vaultMeta.vaultId } : {}),
+          ...(vaultMeta?.shiftLogId ? { shiftLogId: vaultMeta.shiftLogId } : {}),
           ...fiscalMeta
         } as SaleRecord;
 
         const saleRef = doc(this.db!, 'sales', finalizedSaleRecord.id);
         transaction.set(saleRef, safeFirestorePayload(finalizedSaleRecord));
 
-        // Prepare clean freed table document
-        const cleanFreedTable = {
-          id: tableData.id,
-          number: tableIdentifier,
-          tableNumber: tableIdentifier,
-          name: tableData.name || `Τραπέζι ${tableIdentifier}`,
-          seats: tableData.seats || tableData.capacity || 4,
-          capacity: tableData.seats || tableData.capacity || 4,
-          section: tableData.section || 'INDOOR',
-          zone: tableData.zone || 'Σάλα',
-          tenantId: tableData.tenantId || tenantId,
-          storeId: tableData.storeId || storeId,
-          status: 'FREE' as const,
-          currentTotal: 0,
-          activeOrder: null,
-          activeOrderId: null,
-          waiterId: null,
-          waiterName: null,
-          assignedWaiterId: null,
-          assignedWaiterName: null,
-          reservation: null
-        };
-
-        transaction.set(tableRef, cleanFreedTable);
+        const { firestorePayload, signalPayload } = this.buildFreedTableRecord(
+          tableData,
+          resolvedId,
+          tenantId,
+          storeId
+        );
+        freedSignalTable = signalPayload;
+        transaction.set(tableRef, safeFirestorePayload(firestorePayload));
       });
 
-      // Update local reactive state only after transaction commits successfully
-      this.tables.update(list => list.map(t => t.id === tableId ? ({
-        ...t,
-        status: 'FREE',
-        currentTotal: 0,
-        activeOrder: undefined,
-        activeOrderId: undefined,
-        waiterId: undefined,
-        waiterName: undefined
-      } as Table) : t));
-
-      if (finalizedSaleRecord && typeof onPaymentSuccessFn === 'function') {
-       const sale = finalizedSaleRecord as SaleRecord;
-console.log('[TEST 1 - SALE]', {
-  tableId,
-  paymentMethod,
-  grandTotal: sale.grandTotal,
-  saleId: sale.id
-});
-await onPaymentSuccessFn(sale);
-        await onPaymentSuccessFn(finalizedSaleRecord);
+      if (freedSignalTable) {
+        this.tables.update(list => list.map(t => t.id === resolvedId ? freedSignalTable! : t));
       }
 
+      if (finalizedSaleRecord && typeof onPaymentSuccessFn === 'function') {
+        const sale = finalizedSaleRecord as SaleRecord;
+        console.log('[TEST 1 - SALE]', {
+          tableId: resolvedId,
+          paymentMethod,
+          grandTotal: sale.grandTotal,
+          saleId: sale.id
+        });
+        await onPaymentSuccessFn(sale);
+      }
     } catch (err: any) {
-      if (err.message === 'ALREADY_SETTLED') {
+      const failedSale = finalizedSaleRecord as SaleRecord | null;
+      console.error('[TEST 4 - FIRESTORE ERROR]', {
+        code: err?.code,
+        message: err?.message,
+        resolvedId,
+        tenantId,
+        storeId,
+        saleId: failedSale?.id,
+        saleTenantId: failedSale?.tenantId,
+        saleStoreId: failedSale?.storeId
+      });
+
+      if (err?.message === 'ALREADY_SETTLED') {
         alert('ℹ️ Το τραπέζι έχει ήδη εξοφληθεί ή αποδεσμευτεί από άλλο τερματικό.');
-        // Refresh local table view
-        this.tables.update(list => list.map(t => t.id === tableId ? ({ ...t, status: 'FREE', currentTotal: 0, activeOrder: undefined } as Table) : t));
+        const existing = this.tables().find(t => t.id === resolvedId);
+        const { signalPayload } = this.buildFreedTableRecord(existing, resolvedId, tenantId, storeId);
+        this.tables.update(list => list.map(t => t.id === resolvedId ? signalPayload : t));
         return;
       }
 
-      if (err.message === 'UNSENT_ITEMS') {
+      if (err?.message === 'UNSENT_ITEMS') {
         alert('⚠️ Υπάρχουν εκκρεμή προϊόντα που δεν έχουν σταλεί στην κουζίνα! Πατήστε "Αποστολή" πρώτα.');
         throw err;
       }
@@ -876,55 +933,23 @@ await onPaymentSuccessFn(sale);
     if (!tableId) return;
 
     const { tenantId, storeId } = this.getActiveTenantAndStore();
-    const table = this.tables().find(t => t.id === tableId);
-    const tableIdentifier = table?.number ?? table?.tableNumber ?? (tableId.includes('takeaway') ? '99' : '1');
+    const resolvedId = this.normalizeTableId(tableId, storeId);
+    const table = this.tables().find(t => t.id === resolvedId);
 
-    const cleanFreedTable = {
-      id: tableId,
-      number: tableIdentifier,
-      tableNumber: tableIdentifier,
-      name: table?.name || (tableId.includes('takeaway') ? '🛍️ Takeaway / Πακέτο' : `Τραπέζι ${tableIdentifier}`),
-      seats: table?.seats || table?.capacity || 4,
-      capacity: table?.seats || table?.capacity || 4,
-      section: table?.section || (tableId.includes('takeaway') ? 'TAKEAWAY' : 'INDOOR'),
-      zone: table?.zone || (tableId.includes('takeaway') ? 'Takeaway' : 'Σάλα'),
-      tenantId: table?.tenantId || tenantId,
-      storeId: table?.storeId || storeId,
-      status: 'FREE' as const,
-      currentTotal: 0,
-      activeOrder: null,
-      activeOrderId: null,
-      waiterId: null,
-      waiterName: null,
-      assignedWaiterId: null,
-      assignedWaiterName: null,
-      reservation: null
-    };
-
-    this.tables.update(list =>
-      list.map(t =>
-        t.id === tableId
-          ? ({
-              ...t,
-              status: 'FREE',
-              currentTotal: 0,
-              activeOrder: undefined,
-              activeOrderId: undefined,
-              waiterId: undefined,
-              waiterName: undefined,
-              assignedWaiterId: undefined,
-              assignedWaiterName: undefined,
-              reservation: undefined
-            } as Table)
-          : t
-      )
+    const { firestorePayload, signalPayload } = this.buildFreedTableRecord(
+      table,
+      resolvedId,
+      tenantId,
+      storeId
     );
 
-    if (this.db && tableId !== 'takeaway-counter') {
+    this.tables.update(list => list.map(t => t.id === resolvedId ? signalPayload : t));
+
+    if (this.db) {
       try {
-        await setDoc(doc(this.db, 'tables', tableId), cleanFreedTable);
+        await setDoc(doc(this.db, 'tables', resolvedId), safeFirestorePayload(firestorePayload));
       } catch (err) {
-        console.error('[TableOrderService] Error clearing table after B2B invoice handoff:', err);
+        console.error('[TableOrderService] Error clearing table without sale:', err);
       }
     }
   }
@@ -967,8 +992,8 @@ await onPaymentSuccessFn(sale);
   }
 
   public async moveOrMergeTable(
-    sourceTableId: string, 
-    targetTableId: string, 
+    sourceTableId: string,
+    targetTableId: string,
     currentEmp?: Employee | null
   ): Promise<{ success: boolean; message: string }> {
     const allTables = this.tables();
@@ -979,7 +1004,6 @@ await onPaymentSuccessFn(sale);
       return { success: false, message: 'Μη έγκυρο τραπέζι πηγής ή προορισμού.' };
     }
 
-    // Tenant check: ensure source and target are strictly in the same tenant and store
     if (source.tenantId !== target.tenantId || source.storeId !== target.storeId) {
       return { success: false, message: 'Απαγορεύεται η συγχώνευση τραπεζιών διαφορετικών καταστημάτων.' };
     }
@@ -992,9 +1016,10 @@ await onPaymentSuccessFn(sale);
     const existingTargetItems = target.activeOrder?.items || [];
     const mergedItems = [...existingTargetItems, ...sourceItems];
 
-    const subtotalNet = mergedItems.reduce((acc, i) => i.status !== 'VOIDED' ? acc + (i.unitPrice * i.quantity) : acc, 0);
-    const grandTotal = mergedItems.reduce((acc, i) => i.status !== 'VOIDED' ? acc + (i.finalItemPrice * i.quantity) : acc, 0);
-    const totalTax = grandTotal - subtotalNet;
+    const combinedPaidSoFar =
+      Number((target.activeOrder as any)?.amountPaidSoFar || 0) +
+      Number((source.activeOrder as any)?.amountPaidSoFar || 0);
+    const { grandTotal, subtotalNet, totalTax } = this.computeOrderFinancials(mergedItems, combinedPaidSoFar);
 
     const baseActiveOrder = target.activeOrder || source.activeOrder!;
     const targetTableNum = target.number ?? target.tableNumber ?? target.id;
@@ -1015,21 +1040,18 @@ await onPaymentSuccessFn(sale);
         subtotalNet,
         totalTax,
         grandTotal,
+        amountPaidSoFar: combinedPaidSoFar,
         status: 'OPEN'
       } as any
     };
 
-    const clearedSourceTable: Table = {
-      ...source,
-      status: 'FREE',
-      currentTotal: 0,
-      activeOrder: undefined,
-      assignedWaiterName: undefined
-    };
+    const { tenantId, storeId } = this.getActiveTenantAndStore();
+    const { firestorePayload: freedSourceFirestore, signalPayload: freedSourceSignal } =
+      this.buildFreedTableRecord(source, sourceTableId, tenantId, storeId);
 
-    this.tables.update((list: Table[]) =>
-      list.map((tbl: Table): Table => {
-        if (tbl.id === sourceTableId) return clearedSourceTable;
+    this.tables.update(list =>
+      list.map(tbl => {
+        if (tbl.id === sourceTableId) return freedSourceSignal;
         if (tbl.id === targetTableId) return updatedTargetTable;
         return tbl;
       })
@@ -1038,28 +1060,31 @@ await onPaymentSuccessFn(sale);
     if (this.db) {
       try {
         await Promise.all([
-          setDoc(doc(this.db, 'tables', sourceTableId), cleanUndefined(clearedSourceTable), { merge: false }),
-          setDoc(doc(this.db, 'tables', targetTableId), cleanUndefined(updatedTargetTable), { merge: true })
+          setDoc(doc(this.db, 'tables', sourceTableId), safeFirestorePayload(freedSourceFirestore), { merge: false }),
+          setDoc(doc(this.db, 'tables', targetTableId), safeFirestorePayload(updatedTargetTable), { merge: true })
         ]);
       } catch (err) {
         console.error('Error persisting table move/merge to Firestore:', err);
       }
     }
 
-    return { 
-      success: true, 
-      message: `Επιτυχής μεταφορά από #${sourceTableNum} στο #${targetTableNum}` 
+    return {
+      success: true,
+      message: `Επιτυχής μεταφορά από #${sourceTableNum} στο #${targetTableNum}`
     };
   }
 
   public async settlePartialItems(
-    tableId: string, 
-    itemIdsToSettle: string[], 
+    tableId: string,
+    itemIdsToSettle: string[],
     method: 'CASH' | 'CARD',
     currentEmp: Employee | null = null,
-    onPaymentSuccessFn?: (saleRecord: SaleRecord) => void
+    onPaymentSuccessFn?: (saleRecord: SaleRecord) => void | Promise<void>,
+    vaultMeta?: { vaultId?: string; shiftLogId?: string }
   ): Promise<{ success: boolean; remainingTotal: number }> {
-    const table = this.tables().find(t => t.id === tableId);
+    const { tenantId, storeId } = this.getActiveTenantAndStore();
+    const resolvedId = this.normalizeTableId(tableId, storeId);
+    const table = this.tables().find(t => t.id === resolvedId);
     if (!table || !table.activeOrder) return { success: false, remainingTotal: 0 };
 
     const allItems = table.activeOrder.items || [];
@@ -1070,32 +1095,28 @@ await onPaymentSuccessFn(sale);
       return { success: false, remainingTotal: Number(table.currentTotal || 0) };
     }
 
-    // 1. Calculate financial totals for the items being settled now
-    const paidGrandTotal = Number(itemsToPay.reduce((acc, i) => acc + (Number(i.finalItemPrice) * Number(i.quantity)), 0).toFixed(2));
-    const paidSubtotalNet = Number((paidGrandTotal / 1.13).toFixed(2));
-    const paidTotalTax = Number((paidGrandTotal - paidSubtotalNet).toFixed(2));
-
-    const { tenantId, storeId } = this.getActiveTenantAndStore();
+    const scopedTenantId = (tenantId || storeId || '').trim();
     const tableIdentifier = table.number ?? table.tableNumber ?? '1';
-
-    // 2. Generate an authoritative SaleRecord for the settled partition
     const fiscalMeta = this.resolveMyDataFiscalClassification(table);
+    const paidCalc = this.computeOrderFinancials(itemsToPay, 0);
 
     const partialSaleRecord: SaleRecord = {
       id: `SALE-PARTIAL-${Date.now()}`,
-      tenantId: tenantId || table.tenantId || currentEmp?.tenantId || '',
-      storeId: storeId || table.storeId || currentEmp?.storeId || '',
-      orderId: table.activeOrder.orderId,
-      tableId: table.id,
+     tenantId: scopedTenantId,
+     storeId: scopedTenantId,
+     orderId: table.activeOrder.orderId,
+     tableId: resolvedId,
       tableNumber: Number(tableIdentifier) || 0,
       waiterId: currentEmp?.id || 'EMP-SYSTEM',
       waiterName: currentEmp?.name || 'Σερβιτόρος',
       paymentMethod: method,
       items: itemsToPay,
-      subtotalNet: paidSubtotalNet,
-      totalTax: paidTotalTax,
-      grandTotal: paidGrandTotal,
+      subtotalNet: paidCalc.subtotalNet,
+      totalTax: paidCalc.totalTax,
+      grandTotal: paidCalc.grandTotal,
       timestamp: new Date().toISOString(),
+      ...(vaultMeta?.vaultId ? { vaultId: vaultMeta.vaultId } : {}),
+      ...(vaultMeta?.shiftLogId ? { shiftLogId: vaultMeta.shiftLogId } : {}),
       ...fiscalMeta
     } as SaleRecord;
 
@@ -1107,63 +1128,53 @@ await onPaymentSuccessFn(sale);
       }
     }
 
-    // 3. Callback to credit the waiter's active vault session
     if (typeof onPaymentSuccessFn === 'function') {
-      onPaymentSuccessFn(partialSaleRecord);
+      await onPaymentSuccessFn(partialSaleRecord);
     }
 
-    // 4. If no items remain, free the table completely
     if (remainingItems.length === 0 || remainingItems.every(i => i.status === 'VOIDED')) {
-      const cleanFreedTable = {
-        ...table,
-        status: 'FREE' as const,
-        currentTotal: 0,
-        activeOrder: null,
-        activeOrderId: null,
-        waiterId: null,
-        waiterName: null,
-        assignedWaiterId: null,
-        assignedWaiterName: null,
-        reservation: null
-      };
+      const { firestorePayload, signalPayload } = this.buildFreedTableRecord(
+        table,
+        resolvedId,
+        tenantId,
+        storeId
+      );
 
-      this.tables.update(list => list.map(t => t.id === tableId ? (cleanFreedTable as any) : t));
+      this.tables.update(list => list.map(t => t.id === resolvedId ? signalPayload : t));
 
       if (this.db) {
-        await setDoc(doc(this.db, 'tables', tableId), cleanFreedTable);
+        await setDoc(doc(this.db, 'tables', resolvedId), safeFirestorePayload(firestorePayload));
       }
 
       return { success: true, remainingTotal: 0 };
     }
 
-    // 5. Update table with remaining unpaid items
-    const remainingGrandTotal = Number(remainingItems.reduce((acc, i) => i.status !== 'VOIDED' ? acc + (i.finalItemPrice * i.quantity) : acc, 0).toFixed(2));
-    const remainingSubtotalNet = Number((remainingGrandTotal / 1.13).toFixed(2));
-    const remainingTotalTax = Number((remainingGrandTotal - remainingSubtotalNet).toFixed(2));
+    const paidSoFar = Number((table.activeOrder as any)?.amountPaidSoFar || 0);
+    const remainingCalc = this.computeOrderFinancials(remainingItems, paidSoFar);
 
     const updatedTable: Table = {
       ...table,
-      currentTotal: remainingGrandTotal,
+      currentTotal: remainingCalc.grandTotal,
       activeOrder: {
         ...table.activeOrder,
         items: remainingItems,
-        subtotalNet: remainingSubtotalNet,
-        totalTax: remainingTotalTax,
-        grandTotal: remainingGrandTotal
+        subtotalNet: remainingCalc.subtotalNet,
+        totalTax: remainingCalc.totalTax,
+        grandTotal: remainingCalc.grandTotal
       } as any
     };
 
-    this.tables.update(list => list.map(t => t.id === tableId ? updatedTable : t));
+    this.tables.update(list => list.map(t => t.id === resolvedId ? updatedTable : t));
 
     if (this.db) {
       try {
-        await setDoc(doc(this.db, 'tables', tableId), safeFirestorePayload(updatedTable));
+        await setDoc(doc(this.db, 'tables', resolvedId), safeFirestorePayload(updatedTable));
       } catch (e) {
         console.error('Error updating remaining items on table:', e);
       }
     }
 
-    return { success: true, remainingTotal: remainingGrandTotal };
+    return { success: true, remainingTotal: remainingCalc.grandTotal };
   }
 
   private resolveMyDataFiscalClassification(table: Partial<Table>): {

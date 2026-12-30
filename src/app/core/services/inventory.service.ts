@@ -67,19 +67,25 @@ export class InventoryService {
    * Dynamic Resolver for Tenant ID & Store ID
    */
   private getActiveTenantAndStore(): { tenantId: string; storeId: string } {
-    const tenantId = 
-      (this.tenantContext as any).currentTenantId?.() || 
-      (this.tenantContext as any).tenantId?.() || 
-      'coffee-shop-demo';
+  const ctx = this.tenantContext as {
+    currentTenantId?: () => string | null | undefined;
+    tenantId?: () => string | null | undefined;
+    currentStoreId?: () => string | null | undefined;
+    activeStoreId?: () => string | null | undefined;
+    storeId?: () => string | null | undefined;
+  };
 
-    const storeId = 
-      (this.tenantContext as any).currentStoreId?.() || 
-      (this.tenantContext as any).activeStoreId?.() || 
-      (this.tenantContext as any).storeId?.() || 
-      'store-1';
+  const tenantId = (
+    ctx.currentTenantId?.() ||
+    ctx.tenantId?.() ||
+    'coffee-shop-demo'
+  ).trim();
 
-    return { tenantId, storeId };
-  }
+  // signals cannot split table, vault, or lock queries.
+  const storeId = tenantId;
+
+  return { tenantId, storeId };
+}
 
   /**
    * Attach Firebase Firestore database reference & start realtime listeners strictly isolated by storeId

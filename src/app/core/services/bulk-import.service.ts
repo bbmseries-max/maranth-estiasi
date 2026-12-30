@@ -69,12 +69,24 @@ export class BulkImportService {
   }
 
   private getActiveStoreId(): string {
-    return localStorage.getItem('active_store_id') || 
-           (this.tenantContext as any).currentStoreId?.() || 
-           (this.tenantContext as any).activeStoreId?.() || 
-           (this.tenantContext as any).storeId?.() || 
-           'store-1';
-  }
+  const ctx = this.tenantContext as {
+    currentStoreId?: () => string | null | undefined;
+    activeStoreId?: () => string | null | undefined;
+    currentTenantId?: () => string | null | undefined;
+    storeId?: () => string | null | undefined;
+  };
+
+  const resolved =
+    ctx.currentStoreId?.() ||
+    ctx.activeStoreId?.() ||
+    ctx.storeId?.() ||
+    ctx.currentTenantId?.() ||
+    localStorage.getItem('active_store_id') ||
+    localStorage.getItem('active_tenant_id') ||
+    'coffee-shop-demo';
+
+  return resolved.trim();
+}
 
   /**
    * Universal CSV & JSON Parser

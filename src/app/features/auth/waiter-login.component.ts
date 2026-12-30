@@ -102,26 +102,26 @@ export class WaiterLoginComponent implements OnInit {
     return r === 'KITCHEN' || r === 'CHEF' || r === 'BAR' || r === 'BARISTA' || r === 'BARMAN';
   }
 
-  private handleSuccessfulAuth(employee: Employee): void {
+  private async handleSuccessfulAuth(employee: Employee): Promise<void> {
     if (this.isKitchenOrBarRole(employee.role)) {
-      this.posService.setLoggedInEmployee(employee, 0);
+      await this.posService.setLoggedInEmployee(employee, 0);
+      this.autoLogoutService.startMonitoring();
       this.redirectByRole(employee.role);
       return;
     }
 
-    const activeVaults = this.posService.activeVaultSessions() || [];
-    const existingVault = activeVaults.find(
-      v => v.status === 'OPEN' && v.waiterId === employee.id
-    );
+    const existingVault = await this.posService.findExistingActiveVault(employee);
 
     if (existingVault) {
-      this.posService.setLoggedInEmployee(employee, existingVault.startingFloat);
+      await this.posService.setLoggedInEmployee(employee, existingVault.startingFloat ?? 0);
+      this.autoLogoutService.startMonitoring();
       this.redirectByRole(employee.role);
-    } else {
-      this.pendingEmployee.set(employee);
-      this.startingFloat = 50;
-      this.step.set('SHIFT_SETUP');
+      return;
     }
+
+    this.pendingEmployee.set(employee);
+    this.startingFloat = 50;
+    this.step.set('SHIFT_SETUP');
   }
 
   private redirectByRole(role?: string): void {
@@ -144,7 +144,7 @@ export class WaiterLoginComponent implements OnInit {
     const floatAmount = Number(this.startingFloat) >= 0 ? Number(this.startingFloat) : 0;
 
     try {
-      this.posService.setLoggedInEmployee(emp, floatAmount);
+      await this.posService.setLoggedInEmployee(emp, floatAmount);
       this.autoLogoutService.startMonitoring();
       this.redirectByRole(emp.role);
     } catch (err) {

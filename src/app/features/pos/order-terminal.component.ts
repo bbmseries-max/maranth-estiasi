@@ -33,7 +33,6 @@ export class OrderTerminalComponent implements OnInit {
   private printerService = inject(ThermalPrinterService);
   private route = inject(ActivatedRoute);
   private router = inject(Router);
-  private ngZone = inject(NgZone);
   public tenantContext = inject(TenantContextService);
   public posService = inject(RestaurantPosService);
   private connectionService = inject(ConnectionStatusService);
@@ -78,10 +77,6 @@ export class OrderTerminalComponent implements OnInit {
   );
 
   private currentSlug(): string {
-    return this.tenantContext.currentTenantId() || 'coffee-shop-demo';
-  }
-
-  private getTenantSlug(): string {
     return this.tenantContext.currentTenantId() || 'coffee-shop-demo';
   }
 
@@ -314,13 +309,21 @@ export class OrderTerminalComponent implements OnInit {
 
     this.activeTableId.set(tableId);
 
-    const tablesList = this.posService.tables();
-    if (tablesList.length > 0) {
-      const currentTable = this.activeTable();
-      if (!currentTable) {
-        console.warn(`[Security] Unauthorized or non-existent table navigation: ${tableId}`);
-        this.router.navigate(['/t', slug, 'floor-plan'], { replaceUrl: true });
-      }
+    if (tableId === 'takeaway-counter' || tableId.endsWith('takeaway-counter')) {
+      void this.posService.ensureTakeawayTableExists(this.tenantContext.currentStoreId());
+    }
+
+    const currentTenant = this.tenantContext.currentTenantId();
+    const currentStore = this.tenantContext.currentStoreId();
+    const storeTables = this.posService.tables().filter(
+      t =>
+        (!t.tenantId || t.tenantId === currentTenant) &&
+        (!t.storeId || t.storeId === currentStore)
+    );
+
+    if (storeTables.length > 0 && !this.activeTable()) {
+      console.warn(`[Security] Unauthorized or non-existent table navigation: ${tableId}`);
+      this.router.navigate(['/t', slug, 'floor-plan'], { replaceUrl: true });
     }
   }
 
@@ -550,7 +553,7 @@ export class OrderTerminalComponent implements OnInit {
       });
 
       // 2. Deduct stock, log audit, and free the table via posService (no B2C Z-Report entry)
-      await this.posService.clearTableForB2BInvoice(tableId);
+      await this.posService.clearTableForB2BInvoice(tableId, paymentMethod);
 
       this.showB2BConfirmModal.set(false);
       this.router.navigate(['/t', this.currentSlug(), 'floor-plan'], { replaceUrl: true });
@@ -621,20 +624,47 @@ export class OrderTerminalComponent implements OnInit {
     const itemIds = this.selectedItemIdsForSplit();
     if (!tableId || itemIds.length === 0 || this.isProcessing()) return;
 
+    if (this.hasPendingItems()) {
+      alert('⛔ Παρακαλώ πατήστε πρώτα "Αποστολή" στην κουζίνα πριν τον μερικό διαχωρισμό!');
+      return;
+    }
+
+    if (this.posService.fiscalMode() === 'FISCAL_EXS2') {
+      const bridgeReady = await this.fhmBridge.checkHealth();
+      if (!bridgeReady) {
+        alert('⛔ Ο Φορολογικός Μηχανισμός (FHM Bridge) είναι εκτός σύνδεσης! Ελέγξτε το bridge ή το καλώδιο eXS II.');
+        return;
+      }
+    }
+
+    const table = this.activeTable();
+    const settledItems = (table?.activeOrder?.items || []).filter(
+      i => itemIds.includes(i.id) && i.status !== 'VOIDED'
+    );
+    const settledQtyByItemId = new Map(settledItems.map(i => [i.id, i.quantity]));
+
     this.isProcessing.set(true);
     try {
       const res = await this.posService.settlePartialItems(tableId, itemIds, method);
       if (res?.success) {
+        settledItems.forEach(orderItem => {
+          const matchingProd = this.products().find(p => p.id === orderItem.productId);
+          const qty = settledQtyByItemId.get(orderItem.id) ?? orderItem.quantity;
+          if (matchingProd && qty > 0) {
+            this.posService.deductRecipeIngredients(matchingProd, qty);
+          }
+        });
+
         this.selectedItemIdsForSplit.set([]);
         this.showSplitBillModal.set(false);
-        if (res.remainingTotal === 0) {
-          this.router.navigate(['/t', this.currentSlug(), 'floor-plan'], { replaceUrl: true });
+        if (res.remainingTotal <= 0.01) {
+          await this.router.navigate(['/t', this.currentSlug(), 'floor-plan'], { replaceUrl: true });
         }
       } else {
         alert('Σφάλμα κατά τον μερικό διαχωρισμό.');
       }
     } catch (err) {
-      console.error('Split settlement error:', err);
+      console.error('Split settlement error:', { tableId, method, err });
       alert('Σφάλμα κατά την πληρωμή του διαχωρισμού.');
     } finally {
       this.isProcessing.set(false);
@@ -692,6 +722,11 @@ export class OrderTerminalComponent implements OnInit {
 
   // --- ➗ SPLIT ACTIONS ---
   public openSplitModal(): void {
+    if (this.hasPendingItems()) {
+      alert('⛔ Παρακαλώ πατήστε πρώτα "Αποστολή" στην κουζίνα πριν τον διαχωρισμό λογαριασμού!');
+      return;
+    }
+
     this.selectedItemIdsForSplit.set([]);
     this.equalSplitParts.set(2);
     this.splitMode.set('ITEMS');

@@ -8,6 +8,7 @@ import { FiscalSyncService } from './fiscal-sync.service';
 import {
   getFirestore,
   collection,
+  writeBatch,
   doc,
   orderBy,
   limit,
@@ -23,6 +24,7 @@ import {
   where,
   Unsubscribe
 } from 'firebase/firestore';
+import { VaultFinancialService } from './vault-financial.service';
 import { FiscalMode } from '../modals/fiscal.model';
 import { FhmBridgeService, FhmIssueResult } from './fhm-bridge.service';
 import { InventoryService } from './inventory.service';
@@ -55,6 +57,15 @@ export interface OpenVaultOptions {
   reuseExisting?: boolean;
 }
 
+export interface MyDataReportBreakdown {
+  totalCash: number;
+  totalCard: number;
+  alp11_1Total: number;
+  alp11_1Count: number;
+  apy11_2Total: number;
+  apy11_2Count: number;
+}
+
 export class DuplicateActiveVaultError extends Error {
   public readonly code = 'DUPLICATE_ACTIVE_VAULT';
   public readonly existingVaultId: string;
@@ -85,6 +96,7 @@ function cleanUndefined(obj: any): any {
 export class RestaurantPosService {
   private ngZone = inject(NgZone);
   public tenantContext = inject(TenantContextService);
+  public vaultFinancialService = inject(VaultFinancialService);
   public db: any = null;
   private router = inject(Router);
   private fhmBridge = inject(FhmBridgeService);
@@ -94,11 +106,9 @@ export class RestaurantPosService {
   public fiscalMode = signal<FiscalMode>(this.loadInitialFiscalMode());
 
   // Active Listeners Lifecycle Trackers
-  private activeVaultsUnsub: Unsubscribe | null = null;
   private salesUnsub: Unsubscribe | null = null;
   private zReportsUnsub: Unsubscribe | null = null;
   private auditLogsUnsub: Unsubscribe | null = null;
-  private isInitialVaultsSync = true;
   private lastBoundScope = '';
 
   // Sub-Services Injection
@@ -124,124 +134,126 @@ export class RestaurantPosService {
   public occupiedTables = this.tableOrderService.occupiedTables;
 
   // Financial & Reporting Signals
-  public allVaultSessions = signal<WaiterVaultSession[]>([]);
-  public activeVaultSessions = signal<WaiterVaultSession[]>([]);
-  public activeVaultSession = signal<WaiterVaultSession | null>(null);
   public auditLogs = signal<AuditLog[]>([]);
-  public zReports = signal<DailyZReportSnapshot[]>([]);
-  public salesHistory = signal<SaleRecord[]>([]);
+  public allVaultSessions = this.vaultFinancialService.allVaultSessions;
+  public activeVaultSessions = this.vaultFinancialService.activeVaultSessions;
+  public activeVaultSession = this.vaultFinancialService.activeVaultSession;
+  public zReports = this.vaultFinancialService.zReports;
+  public salesHistory = this.vaultFinancialService.salesHistory;
   private creditedSaleIds = new Set<string>();
   private openingVaultPromises = new Map<string, Promise<WaiterVaultSession>>();
+
+  public readonly openVaultModalRequested = signal(false);
+public readonly vaultGuardMessage = signal<string | null>(null);
+
+public requestOpenVaultModal(reason?: string): void {
+  this.vaultGuardMessage.set(
+    reason ?? 'Δεν υπάρχει ανοιχτό ταμείο. Ανοίξτε νέο ταμείο πριν τη χρέωση.'
+  );
+  this.openVaultModalRequested.set(true);
+}
+
+public dismissOpenVaultModal(): void {
+  this.openVaultModalRequested.set(false);
+}
+
+public async confirmOpenVaultWithFloat(startingFloat: number): Promise<boolean> {
+  const emp = this.currentEmployee();
+  if (!emp || this.isOpeningVault()) return false;
+
+  this.isOpeningVault.set(true);
+  try {
+    const safeFloat = Math.max(0, this.roundCents(Number(startingFloat || 0)));
+    await this.openWaiterVault(safeFloat, emp);
+    this.openVaultModalRequested.set(false);
+    this.vaultGuardMessage.set(null);
+    return true;
+  } finally {
+    this.isOpeningVault.set(false);
+  }
+}
 
   public reserveTable = this.tableOrderService.reserveTable.bind(this.tableOrderService);
   public cancelReservation = this.tableOrderService.cancelReservation.bind(this.tableOrderService);
 
+  private hasHydratedVaults = false;
+  private lastWaiterOpenVaultId: string | null = null;
   // Tenant Computations
   public activeTenantId = computed(() => {
-    return this.currentEmployee()?.tenantId || this.tenantContext.currentTenantId();
+    return this.tenantContext.currentTenantId();
   });
 
   private getTenantSlug(): string {
-    return this.tenantContext.currentTenantId() || 'coffee-shop-demo';
+    return this.activeTenantId() || 'coffee-shop-demo';
   }
 
   public activeStoreId = computed(() => {
-    return this.currentEmployee()?.storeId || this.tenantContext.currentStoreId();
+    const tenantId = this.activeTenantId();
+    return this.tenantContext.resolveStoreId(tenantId, this.tenantContext.currentStoreId());
   });
 
   private getVaultLockKey(tenantId: string, storeId: string, waiterId: string): string {
-  return `${tenantId}__${storeId}__${waiterId}`;
-}
+    return `${tenantId}__${storeId}__${waiterId}`;
+  }
 
-  // Occupied Tables Count
-  public occupiedTablesCount = computed(() => {
-    const currentTenant = this.activeTenantId();
-    const currentStore = this.activeStoreId();
+  // Delegate directly to TableOrderService (single source of truth, split-aware & scope-filtered)
+  public occupiedTablesCount = computed(() => this.tableOrderService.occupiedTables().length);
+  public totalLiveFloorRevenue = this.tableOrderService.totalLiveFloorRevenue;
+  public liveFloorRevenue = this.tableOrderService.totalLiveFloorRevenue;
 
-    return this.tables().filter(t => {
-      const matchScope = (!t.tenantId || t.tenantId === currentTenant) && (!t.storeId || t.storeId === currentStore);
-      const isOccupied = t.status !== 'FREE' && t.status !== 'AVAILABLE';
-      return matchScope && isOccupied;
-    }).length;
-  });
+  // Financial Totals (rounded safely to 2 decimals to prevent IEEE-754 float drift)
+  public totalDailyCashInVaults = computed(() =>
+    Number(this.activeVaultSessions().reduce((acc, v) => acc + (Number(v.cashCollected) || 0), 0).toFixed(2))
+  );
 
-  // Live Floor Revenue Calculation
-  public totalLiveFloorRevenue = computed(() => {
-    const currentTenant = this.activeTenantId();
-    const currentStore = this.activeStoreId();
-    let total = 0;
+  public totalDailyCardInVaults = computed(() =>
+    Number(this.activeVaultSessions().reduce((acc, v) => acc + (Number(v.cardCollected) || 0), 0).toFixed(2))
+  );
 
-    const storeTables = this.tables().filter(t =>
-      (!t.tenantId || t.tenantId === currentTenant) &&
-      (!t.storeId || t.storeId === currentStore)
-    );
-
-    for (const table of storeTables) {
-      if (table.status === 'FREE' || table.status === 'AVAILABLE') continue;
-
-      const orderObj = (table as any).activeOrder || (table as any).currentOrder || (table as any).order;
-      const itemsList = orderObj?.items || (table as any).items || [];
-
-      if (Array.isArray(itemsList) && itemsList.length > 0) {
-        for (const item of itemsList) {
-          if (item && item.status !== 'VOIDED') {
-            const rawPrice = item.finalItemPrice ?? item.unitPrice ?? item.price ?? 0;
-            const price = Number(rawPrice) || 0;
-            const qty = Number(item.quantity || 1);
-            total += price * qty;
-          }
-        }
-      } else if (orderObj && typeof orderObj.total === 'number' && orderObj.total > 0) {
-        total += Number(orderObj.total);
-      }
-    }
-
-    return Number(total.toFixed(2));
-  });
-
-  public liveFloorRevenue = computed(() => this.totalLiveFloorRevenue());
-
-  // Financial Totals
-  public totalDailyCashInVaults = computed(() => {
-    return this.activeVaultSessions().reduce((acc, v) => acc + (v.cashCollected || 0), 0);
-  });
-
-  public totalDailyCardInVaults = computed(() => {
-    return this.activeVaultSessions().reduce((acc, v) => acc + (v.cardCollected || 0), 0);
-  });
-
-  public totalDailyStartingFloats = computed(() => {
-    return this.activeVaultSessions().reduce((acc, v) => acc + (v.startingFloat || 0), 0);
-  });
+  public totalDailyStartingFloats = computed(() =>
+    Number(this.activeVaultSessions().reduce((acc, v) => acc + (Number(v.startingFloat) || 0), 0).toFixed(2))
+  );
 
   public totalDailyGrossSales = computed(() => {
-    const settledSalesTotal = this.currentWindowSales().reduce((acc, s) => acc + (s.grandTotal || 0), 0);
+    const settledSalesTotal = this.currentWindowSales().reduce((acc, s) => acc + (Number(s.grandTotal) || 0), 0);
     return Number((settledSalesTotal + this.totalLiveFloorRevenue()).toFixed(2));
   });
 
-  public totalCashInVaults = computed(() => this.totalDailyCashInVaults());
-  public totalCardInVaults = computed(() => this.totalDailyCardInVaults());
-  public totalStartingFloats = computed(() => this.totalDailyStartingFloats());
-  public totalGrossSales = computed(() => this.totalDailyGrossSales());
+  // Backwards-compatible signal aliases for templates
+  public totalCashInVaults = this.totalDailyCashInVaults;
+  public totalCardInVaults = this.totalDailyCardInVaults;
+  public totalStartingFloats = this.totalDailyStartingFloats;
+  public totalGrossSales = this.totalDailyGrossSales;
   public modifierGroups = this.inventoryService.modifierGroups;
 
-  // Finds the timestamp of the last recorded Z-report for this store
+  // Safely finds the latest recorded Z-report timestamp regardless of snapshot sort order
   public lastZReportTimestamp = computed<string | null>(() => {
     const list = this.zReports();
     if (list.length === 0) return null;
-    return list[0].timestamp || null;
+
+    let latestIso: string | null = null;
+    let latestMs = -Infinity;
+
+    for (const report of list) {
+      if (!report?.timestamp) continue;
+      const ms = new Date(report.timestamp).getTime();
+      if (!Number.isNaN(ms) && ms > latestMs) {
+        latestMs = ms;
+        latestIso = report.timestamp;
+      }
+    }
+    return latestIso;
   });
 
-  // Sales strictly belonging to the current open business window
+  // Sales belonging strictly to the current open business window
   public currentWindowSales = computed<SaleRecord[]>(() => {
     const lastZTime = this.lastZReportTimestamp();
     const allSales = this.salesHistory();
-
-    if (!lastZTime) {
-      return allSales;
-    }
+    if (!lastZTime) return allSales;
 
     const lastZEpoch = new Date(lastZTime).getTime();
+    if (Number.isNaN(lastZEpoch)) return allSales;
+
     return allSales.filter(s => new Date(s.timestamp).getTime() > lastZEpoch);
   });
 
@@ -310,29 +322,31 @@ export class RestaurantPosService {
 
   public vatData = computed(() => this.vatBreakdown());
 
+  
+
   constructor() {
     try {
       const app = getApps().length > 0 ? getApp() : initializeApp(environment.firebase);
       this.db = getFirestore(app);
 
-      this.inventoryService.initFirestoreSync(this.db);
-      this.authShiftService.initFirestoreSync(this.db);
-      this.tableOrderService.initFirestoreSync(this.db, () => this.currentEmployee());
-      this.initVaultsSync();
-      this.initFinancialListeners();
-
-      // Seed the initial scope so the effect only reconnects when tenant/store actually changes
+      this.hasHydratedVaults = false;
+      this.lastWaiterOpenVaultId = null;
       this.lastBoundScope = `${this.activeTenantId()}::${this.activeStoreId()}`;
 
+      this.bindActiveStoreListeners();
+
+      // Rebind listeners only when tenantId or storeId actually changes
       effect(() => {
         const tenantId = this.activeTenantId();
         const storeId = this.activeStoreId();
         const scopeKey = `${tenantId}::${storeId}`;
+
         if (this.db && tenantId && storeId && scopeKey !== this.lastBoundScope) {
           this.lastBoundScope = scopeKey;
           this.reconnectActiveStoreSync();
         }
       });
+
       // Force-logout any WAITER if their active shift is closed remotely by a Manager
       effect(() => {
         const emp = this.currentEmployee();
@@ -344,88 +358,109 @@ export class RestaurantPosService {
           this.logoutEmployee();
         }
       });
+
+      // Force-logout any WAITER if their open vault is closed remotely by a Manager
+      effect(() => {
+        const vaults = this.allVaultSessions();
+        const emp = this.currentEmployee();
+
+        if (!this.hasHydratedVaults) {
+          if (vaults.length > 0) {
+            this.hasHydratedVaults = true;
+            this.lastWaiterOpenVaultId = emp
+              ? vaults.find(v => v.waiterId === emp.id && v.status === 'OPEN')?.id ?? null
+              : null;
+          }
+          return;
+        }
+
+        if (!emp) {
+          this.lastWaiterOpenVaultId = null;
+          return;
+        }
+
+        const currentOpen = vaults.find(v => v.waiterId === emp.id && v.status === 'OPEN') ?? null;
+        const isFloorStaff = (emp.role || '').toUpperCase() === 'WAITER';
+
+        if (isFloorStaff && this.lastWaiterOpenVaultId && !currentOpen) {
+          const wasClosed = vaults.some(
+            v => v.id === this.lastWaiterOpenVaultId && v.status === 'CLOSED'
+          );
+          if (wasClosed) {
+            this.lastWaiterOpenVaultId = null;
+            console.warn(`[Vault] Active vault closed for ${emp.name}. Terminating session.`);
+            this.logoutEmployee();
+            return;
+          }
+        }
+
+        this.lastWaiterOpenVaultId = currentOpen?.id ?? null;
+      });
     } catch (e) {
       console.error('Firebase initialization error:', e);
     }
   }
 
+  public readonly hasOpenVaultForCurrentEmployee = computed(() => {
+  const emp = this.currentEmployee();
+  if (!emp) return false;
+
+  const tenantId = this.tenantContext.currentTenantId();
+  return this.activeVaultSessions().some(
+    v =>
+      v.status === 'OPEN' &&
+      (!tenantId || v.tenantId === tenantId) &&
+      (v.waiterId === emp.id || v.waiterName === emp.name)
+  );
+});
+
+public readonly isOpeningVault = signal(false);
+
   public teardownListeners(): void {
-    if (this.salesUnsub) { this.salesUnsub(); this.salesUnsub = null; }
-    if (this.zReportsUnsub) { this.zReportsUnsub(); this.zReportsUnsub = null; }
-    if (this.auditLogsUnsub) { this.auditLogsUnsub(); this.auditLogsUnsub = null; }
-    if (this.activeVaultsUnsub) { this.activeVaultsUnsub(); this.activeVaultsUnsub = null; }
-  }
+    this.salesUnsub?.();
+    this.salesUnsub = null;
 
-  public reconnectActiveStoreSync(emp?: Employee): void {
-    if (!this.db) return;
-    this.teardownListeners();
-    this.inventoryService.initFirestoreSync(this.db);
-    this.authShiftService.initFirestoreSync(this.db);
-    this.tableOrderService.initFirestoreSync(this.db, () => emp || this.currentEmployee());
-    this.initVaultsSync();
-    this.initFinancialListeners();
+    this.zReportsUnsub?.();
+    this.zReportsUnsub = null;
 
-    const { storeId } = this.getActiveTenantAndStore();
-    if (storeId) {
-      void this.ensureTakeawayTableExists(storeId);
-    }
+    this.auditLogsUnsub?.();
+    this.auditLogsUnsub = null;
   }
 
   public getActiveTenantAndStore(): { tenantId: string; storeId: string } {
-    const tenantId =
-      this.activeTenantId() ||
-      localStorage.getItem('active_tenant_id') ||
-      'coffee-shop-demo';
-    const storeId =
-      this.activeStoreId() ||
-      localStorage.getItem('active_store_id') ||
-      'store-1';
-    return { tenantId, storeId };
+    return this.tableOrderService.getActiveTenantAndStore();
+  }
+
+  private bindActiveStoreListeners(): void {
+    if (!this.db) return;
+
+    this.inventoryService.initFirestoreSync(this.db);
+    this.authShiftService.initFirestoreSync(this.db);
+    this.tableOrderService.initFirestoreSync(this.db, () => this.currentEmployee());
+    this.initFinancialListeners();
+  }
+
+  public reconnectActiveStoreSync(_emp?: Employee): void {
+    if (!this.db) return;
+
+    this.hasHydratedVaults = false;
+    this.lastWaiterOpenVaultId = null;
+
+    this.teardownListeners();
+    this.bindActiveStoreListeners();
   }
 
   // Financial Listeners (Query-Scoped)
   public initFinancialListeners(): void {
     if (!this.db) return;
 
-    if (this.salesUnsub) this.salesUnsub();
-    if (this.zReportsUnsub) this.zReportsUnsub();
-    if (this.auditLogsUnsub) this.auditLogsUnsub();
+    this.auditLogsUnsub?.();
+    this.auditLogsUnsub = null;
 
-    const { tenantId, storeId } = this.getActiveTenantAndStore();
+    const { tenantId, storeId } = this.tableOrderService.getActiveTenantAndStore();
 
-    // 1. Scoped Sales
-    const salesQuery = query(
-      collection(this.db, 'sales'),
-      where('tenantId', '==', tenantId),
-      where('storeId', '==', storeId)
-    );
+    this.vaultFinancialService.initFirestoreSync(this.db, () => this.currentEmployee());
 
-    this.salesUnsub = onSnapshot(salesQuery, (snap) => {
-      const list: SaleRecord[] = [];
-      snap.forEach(d => {
-        list.push({ ...(d.data() as SaleRecord), id: d.id });
-      });
-      list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-      this.salesHistory.set(list);
-    }, (err) => console.error(`[Firestore/Security] Sales query error for ${tenantId}:`, err));
-
-    // 2. Scoped Z-Reports
-    const zReportsQuery = query(
-      collection(this.db, 'z_reports'),
-      where('tenantId', '==', tenantId),
-      where('storeId', '==', storeId)
-    );
-
-    this.zReportsUnsub = onSnapshot(zReportsQuery, (snap) => {
-      const list: DailyZReportSnapshot[] = [];
-      snap.forEach(d => {
-        list.push({ ...(d.data() as DailyZReportSnapshot), id: d.id });
-      });
-      list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-      this.zReports.set(list);
-    }, (err) => console.error(`[Firestore/Security] Z-Reports query error for ${tenantId}:`, err));
-
-    // 3. Scoped Audit Logs
     const auditQuery = query(
       collection(this.db, 'auditLogs'),
       where('tenantId', '==', tenantId),
@@ -434,109 +469,16 @@ export class RestaurantPosService {
       limit(100)
     );
 
-    this.auditLogsUnsub = onSnapshot(auditQuery, (snap) => {
-      const list: AuditLog[] = [];
-      snap.forEach(d => {
-        list.push({ ...(d.data() as AuditLog), id: d.id });
-      });
-      this.auditLogs.set(list);
-    }, (err) => console.error(`[Firestore/Security] Audit logs query error for ${tenantId}:`, err));
-  }
-
-  // Vault Management (Query-Scoped)
-  private initVaultsSync(syncClosingVault?: (vault: WaiterVaultSession) => void): void {
-    if (!this.db) return;
-
-    if (this.activeVaultsUnsub) {
-      this.activeVaultsUnsub();
-    }
-
-    const { tenantId, storeId } = this.getActiveTenantAndStore();
-
-    const vaultsQuery = query(
-      collection(this.db, 'vaults'),
-      where('tenantId', '==', tenantId),
-      where('storeId', '==', storeId)
-    );
-
-    this.activeVaultsUnsub = onSnapshot(
-      vaultsQuery,
+    this.auditLogsUnsub = onSnapshot(
+      auditQuery,
       (snap) => {
-        const vaultList: WaiterVaultSession[] = [];
-
-        snap.forEach((docSnap) => {
-          const data = docSnap.data() as WaiterVaultSession;
-          vaultList.push({
-            ...data,
-            id: docSnap.id,
-            startingFloat: Number(data.startingFloat ?? 0),
-            cashCollected: Number(data.cashCollected ?? 0),
-            cardCollected: Number(data.cardCollected ?? 0)
-          });
-        });
-
-        vaultList.sort(
-          (a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime()
-        );
-        this.allVaultSessions.set(vaultList);
-
-        // Capture prior session BEFORE mutating activeVaultSessions so close detection is accurate
-        const previousActiveVault = this.activeVaultSession();
-
-        const activeOnlyRaw = vaultList.filter((v) => v.status === 'OPEN');
-
-        // Only keep a local pending vault if it is not yet present in Firestore
-        if (
-          previousActiveVault &&
-          previousActiveVault.status === 'OPEN' &&
-          !activeOnlyRaw.some((v) => v.id === previousActiveVault.id)
-        ) {
-          activeOnlyRaw.unshift(previousActiveVault);
-        }
-
-        // Deduplicate by waiterId so each employee has at most one active vault card
-        const seenWaiters = new Set<string>();
-        const activeOnly: WaiterVaultSession[] = [];
-        for (const v of activeOnlyRaw) {
-          if (seenWaiters.has(v.waiterId)) continue;
-          seenWaiters.add(v.waiterId);
-          activeOnly.push(v);
-        }
-
-        this.activeVaultSessions.set(activeOnly);
-
-        const emp = this.currentEmployee();
-        if (emp) {
-          const myActiveVault = activeOnly.find((v) => v.waiterId === emp.id) || null;
-          this.activeVaultSession.set(myActiveVault);
-
-          const isFloorStaff = (emp.role || '').toUpperCase() === 'WAITER';
-          const hadOpenVaultClosed =
-            !myActiveVault &&
-            vaultList.some((v) => v.waiterId === emp.id && v.status === 'CLOSED') &&
-            previousActiveVault?.waiterId === emp.id;
-
-          if (isFloorStaff && hadOpenVaultClosed && !this.isInitialVaultsSync) {
-            console.warn(`[Vault] Active vault closed for ${emp.name}. Terminating session.`);
-            this.logoutEmployee();
-          }
-        } else {
-          this.activeVaultSession.set(null);
-        }
-
-        // Refresh any open closure modal with the newest server/local snapshot
-        if (syncClosingVault) {
-          const latestOpen = activeOnly[0];
-          if (latestOpen) {
-            syncClosingVault(latestOpen);
-          }
-        }
-
-        if (this.isInitialVaultsSync) {
-          this.isInitialVaultsSync = false;
-        }
+        const list: AuditLog[] = snap.docs.map((d) => ({
+          ...(d.data() as AuditLog),
+          id: d.id
+        }));
+        this.ngZone.run(() => this.auditLogs.set(list));
       },
-      (err) => console.error(`[Firestore/Security] Vaults sync error for ${tenantId}:`, err)
+      (err) => console.error(`[Firestore/Security] Audit logs query error for ${tenantId}:`, err)
     );
   }
 
@@ -678,6 +620,8 @@ export class RestaurantPosService {
     if (!emp) return;
 
     const { tenantId, storeId } = this.getActiveTenantAndStore();
+    const scopedTenant = (tenantId || storeId || emp.tenantId || '').trim();
+    const scopedStore = (storeId || scopedTenant).trim();
     const cleanFloat = Math.max(0, startingFloat);
 
     const existingOpenVault = this.activeVaultSessions().find(
@@ -691,8 +635,8 @@ export class RestaurantPosService {
 
     const vault: WaiterVaultSession = {
       id: `VAULT-${emp.id}-${Date.now()}`,
-      tenantId: emp.tenantId || tenantId,
-      storeId: emp.storeId || storeId,
+      tenantId: scopedTenant,
+      storeId: scopedStore,
       shiftLogId: `SHIFT-${emp.id}-${Date.now()}`,
       waiterId: emp.id,
       waiterName: emp.name,
@@ -740,6 +684,50 @@ export class RestaurantPosService {
     this.logAudit('VAULT_FLOAT_UPDATED', `Αλλαγή αρχικού ταμείου (${vault.waiterName}): €${cleanFloat.toFixed(2)}`);
   }
 
+  public async findExistingActiveVault(emp: Employee): Promise<WaiterVaultSession | null> {
+    const tenantId = emp.tenantId || this.getActiveTenantAndStore().tenantId;
+    const storeId = emp.storeId || this.getActiveTenantAndStore().storeId;
+
+    // 1. Check already-hydrated store signals first (matches tenant & store)
+    const cached = [...this.activeVaultSessions(), ...this.allVaultSessions()].find((v) => {
+      const status = String(v.status ?? '').toUpperCase();
+      return (
+        v.waiterId === emp.id &&
+        (status === 'OPEN' || status === 'PAUSED') &&
+        (!v.tenantId || v.tenantId === tenantId) &&
+        (!v.storeId || v.storeId === storeId)
+      );
+    });
+    if (cached) return cached;
+
+    // 2. Fallback to Firestore so re-login after idle logout doesn't flash SHIFT_SETUP
+    if (!this.db || !tenantId || !storeId) return null;
+
+    try {
+      const q = query(
+        collection(this.db, 'vaults'),
+        where('tenantId', '==', tenantId),
+        where('storeId', '==', storeId),
+        where('waiterId', '==', emp.id),
+        where('status', 'in', ['OPEN', 'PAUSED'])
+      );
+      const snap = await getDocs(q);
+      if (snap.empty) return null;
+
+      const vaults = snap.docs.map((d) => ({
+        ...(d.data() as WaiterVaultSession),
+        id: d.id,
+      }));
+      vaults.sort(
+        (a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime()
+      );
+      return vaults[0];
+    } catch (err) {
+      console.warn('[Vault] findExistingActiveVault query failed:', err);
+      return null;
+    }
+  }
+
   public getEmployeeOpenVault(empIdOrPin: string): WaiterVaultSession | undefined {
     if (!empIdOrPin) return undefined;
     const target = String(empIdOrPin).trim().toLowerCase();
@@ -756,18 +744,18 @@ export class RestaurantPosService {
     const nowStr = new Date().toISOString();
     const { tenantId, storeId } = this.getActiveTenantAndStore();
 
-    // Update local signals immediately
-    this.activeVaultSessions.set([]);
-    this.activeVaultSession.set(null);
-    this.allVaultSessions.update(list =>
-      list.map(v =>
-        v.status === 'OPEN'
-          ? { ...v, status: 'CLOSED', closedAt: nowStr, notes: 'Admin flush' }
-          : v
-      )
-    );
-
-    if (!this.db) return;
+    if (!this.db) {
+      this.activeVaultSessions.set([]);
+      this.activeVaultSession.set(null);
+      this.allVaultSessions.update(list =>
+        list.map(v =>
+          v.status === 'OPEN'
+            ? { ...v, status: 'CLOSED', closedAt: nowStr, notes: 'Admin flush' }
+            : v
+        )
+      );
+      return;
+    }
 
     try {
       const q = query(
@@ -777,22 +765,55 @@ export class RestaurantPosService {
         where('status', '==', 'OPEN')
       );
       const snap = await getDocs(q);
-      for (const docSnap of snap.docs) {
-        await setDoc(
-          doc(this.db, 'vaults', docSnap.id),
-          { status: 'CLOSED', closedAt: nowStr, notes: 'Admin flush' },
-          { merge: true }
+
+      if (!snap.empty) {
+        const batch = writeBatch(this.db);
+        const closedIds = new Set<string>();
+
+        for (const docSnap of snap.docs) {
+          closedIds.add(docSnap.id);
+          batch.set(
+            doc(this.db, 'vaults', docSnap.id),
+            { status: 'CLOSED', closedAt: nowStr, notes: 'Admin flush' },
+            { merge: true }
+          );
+        }
+
+        await batch.commit();
+
+        this.activeVaultSessions.update(list =>
+          list.filter(v => !closedIds.has(v.id))
         );
+        this.allVaultSessions.update(list =>
+          list.map(v =>
+            closedIds.has(v.id)
+              ? { ...v, status: 'CLOSED', closedAt: nowStr, notes: 'Admin flush' }
+              : v
+          )
+        );
+      } else {
+        this.activeVaultSessions.set([]);
       }
-      this.logAudit('VAULTS_FLUSHED', `Μαζικό κλείσιμο ${snap.size} ανοιχτών ταμείων (Admin flush)`);
+
+      if (
+        this.activeVaultSession() &&
+        this.activeVaultSession()?.status === 'OPEN'
+      ) {
+        this.activeVaultSession.set(null);
+      }
+
+      this.logAudit(
+        'VAULTS_FLUSHED',
+        `Μαζικό κλείσιμο ${snap.size} ανοιχτών ταμείων (Admin flush)`
+      );
     } catch (err) {
       console.error('Error flushing open vaults in Firestore:', err);
+      throw err;
     }
   }
 
   public async closeWaiterVaultSession(closedSession: WaiterVaultSession): Promise<void> {
     const nowStr = new Date().toISOString();
-    const currentEmp = this.currentEmployee();
 
     const startFloat = closedSession.startingFloat || 0;
     const cash = closedSession.cashCollected || 0;
@@ -810,17 +831,26 @@ export class RestaurantPosService {
       cashVariance: variance
     };
 
+    if (this.db && closedSession.id) {
+      try {
+        await setDoc(
+          doc(this.db, 'vaults', closedSession.id),
+          cleanUndefined(finalizedVault),
+          { merge: true }
+        );
+      } catch (err) {
+        console.error('Error saving closed vault:', err);
+        throw err; // Do not mark CLOSED locally or clock out if Firestore rejected the write
+      }
+    }
+
     this.activeVaultSessions.update(list => list.filter(v => v.id !== closedSession.id));
-    this.allVaultSessions.update(list => list.map(v => v.id === closedSession.id ? finalizedVault : v));
+    this.allVaultSessions.update(list =>
+      list.map(v => (v.id === closedSession.id ? finalizedVault : v))
+    );
 
     if (this.activeVaultSession()?.id === closedSession.id) {
       this.activeVaultSession.set(null);
-    }
-
-    if (this.db && closedSession.id) {
-      await setDoc(doc(this.db, 'vaults', closedSession.id), cleanUndefined(finalizedVault), { merge: true }).catch(err => {
-        console.error('Error saving closed vault:', err);
-      });
     }
 
     await this.authShiftService.clockOutEmployeeShift(
@@ -841,10 +871,6 @@ export class RestaurantPosService {
       'VAULT_CLOSED',
       `Κλείσιμο ταμείου (${closedSession.waiterName}): Παράδοση €${handedOver.toFixed(2)}`
     );
-
-    if (currentEmp && currentEmp.id === closedSession.waiterId) {
-      this.logoutEmployee();
-    }
   }
 
   // Inventory & Menu Delegates
@@ -1091,12 +1117,15 @@ export class RestaurantPosService {
     return this.tableOrderService.moveOrMergeTable(sourceTableId, targetTableId, this.currentEmployee());
   }
 
-  // Helper: Resolves the active vault for checkout (Personal -> Store Register -> Auto-Open)
+  // Helper: Resolves the active vault for checkout (Personal -> Store Register -> NO_OPEN_VAULT)
   private async resolveTargetVaultForCheckout(
     currentEmp: Employee,
     targetWaiterVaultId?: string
   ): Promise<WaiterVaultSession> {
-    const activeVaults = this.activeVaultSessions().filter(v => v.status === 'OPEN');
+    const tenantId = this.tenantContext.currentTenantId();
+    const activeVaults = this.activeVaultSessions().filter(
+      v => v.status === 'OPEN' && (!tenantId || v.tenantId === tenantId)
+    );
 
     let chosen: WaiterVaultSession | null = null;
 
@@ -1105,9 +1134,14 @@ export class RestaurantPosService {
     }
 
     if (!chosen) {
-      chosen =
-        activeVaults.find(v => v.waiterId === currentEmp.id) ||
-        (this.activeVaultSession()?.status === 'OPEN' ? this.activeVaultSession() : null);
+      chosen = activeVaults.find(v => v.waiterId === currentEmp.id) || null;
+    }
+
+    if (!chosen) {
+      const fallback = this.activeVaultSession();
+      if (fallback?.status === 'OPEN' && (!tenantId || fallback.tenantId === tenantId)) {
+        chosen = fallback;
+      }
     }
 
     if (!chosen && activeVaults.length > 0) {
@@ -1115,47 +1149,55 @@ export class RestaurantPosService {
     }
 
     if (!chosen) {
-      await this.openWaiterVault(0, currentEmp);
-      chosen = this.activeVaultSession()!;
+      throw new Error(
+        'NO_OPEN_VAULT: Δεν υπάρχει ανοιχτό ταμείο. Ανοίξτε νέο ταμείο πριν τη χρέωση.'
+      );
     }
 
     console.log('[TEST 2 - VAULT PICKED]', {
-      vaultId: chosen?.id,
-      waiterName: chosen?.waiterName,
-      cashBefore: chosen?.cashCollected,
-      cardBefore: chosen?.cardCollected
+      vaultId: chosen.id,
+      waiterName: chosen.waiterName,
+      cashBefore: chosen.cashCollected,
+      cardBefore: chosen.cardCollected
     });
 
     return chosen;
   }
 
   // Helper: Persist vault increment with guaranteed tenant/store scope
+  private roundCents(value: number): number {
+    return Math.round((Number(value) || 0) * 100) / 100;
+  }
+
   private async creditVaultAmount(
     targetVault: WaiterVaultSession | null,
     currentEmp: Employee,
-    method: 'CASH' | 'CARD' | 'DEBT',
+    method: 'CASH' | 'CARD',
     amount: number,
-    saleId?: string
+    saleId?: string,
+    bucket: 'RETAIL' | 'B2B' = 'RETAIL'
   ): Promise<void> {
-    console.log('[VaultCredit CHECK]', {
-      hasDb: !!this.db,
-      vaultId: targetVault?.id,
-      method,
-      amount,
-      saleId
-    });
+    const safeAmount = this.roundCents(amount);
 
-    if (!this.db || !targetVault || amount <= 0) {
+    if (!this.db || !targetVault || safeAmount <= 0 || bucket === 'B2B') {
       console.warn('[VaultCredit SKIPPED]', {
-        reason: !this.db ? 'NO_DB' : !targetVault ? 'NO_VAULT' : 'AMOUNT_LE_ZERO',
-        amount,
-        saleId
+        reason: !this.db
+          ? 'NO_DB'
+          : !targetVault
+          ? 'NO_VAULT'
+          : bucket === 'B2B'
+          ? 'B2B_OUTSIDE_RETAIL_VAULT'
+          : 'AMOUNT_LE_ZERO',
+        method,
+        amount: safeAmount,
+        saleId,
+        bucket
       });
       return;
     }
 
     if (saleId && this.creditedSaleIds.has(saleId)) {
-      console.warn('[VaultCredit DEDUPED]', { saleId, vaultId: targetVault.id, amount });
+      console.warn('[VaultCredit DEDUPED]', { saleId, vaultId: targetVault.id, amount: safeAmount });
       return;
     }
 
@@ -1163,43 +1205,27 @@ export class RestaurantPosService {
       this.creditedSaleIds.add(saleId);
     }
 
-    const { tenantId, storeId } = this.getActiveTenantAndStore();
-    const safeAmount = Number(amount) || 0;
+    const { tenantId } = this.getActiveTenantAndStore();
+    const scopedTenantId = (targetVault.tenantId || currentEmp.tenantId || tenantId).trim();
     const addedCash = method === 'CASH' ? safeAmount : 0;
     const addedCard = method === 'CARD' ? safeAmount : 0;
 
     const vaultRef = doc(this.db, 'vaults', targetVault.id);
-    const payload = {
+    const payload: Record<string, unknown> = {
       id: targetVault.id,
-      tenantId: targetVault.tenantId || currentEmp.tenantId || tenantId,
-      storeId: targetVault.storeId || currentEmp.storeId || storeId,
+      tenantId: scopedTenantId,
+      storeId: scopedTenantId,
       waiterId: targetVault.waiterId || currentEmp.id,
       waiterName: targetVault.waiterName || currentEmp.name,
       openedAt: targetVault.openedAt || new Date().toISOString(),
-      startingFloat: Number(targetVault.startingFloat ?? 0),
+      startingFloat: this.roundCents(targetVault.startingFloat ?? 0),
       cashCollected: increment(addedCash),
       cardCollected: increment(addedCard)
     };
 
-    console.log('[TEST 3 - VAULT CREDIT]', {
-      path: vaultRef.path,
-      method,
-      amount: safeAmount,
-      addedCash,
-      addedCard,
-      saleId
-    });
-
     try {
       await setDoc(vaultRef, payload, { merge: true });
-      console.log('[TEST 4 - FIRESTORE SAVED]', {
-        path: vaultRef.path,
-        addedCash,
-        addedCard,
-        saleId
-      });
     } catch (e) {
-      // Allow retry if Firestore itself rejected the write
       if (saleId) {
         this.creditedSaleIds.delete(saleId);
       }
@@ -1242,8 +1268,18 @@ export class RestaurantPosService {
     );
   }
 
+  public async creditB2BInvoiceDrawer(
+    vault: { id: string; shiftLogId?: string } | null,
+    employee: Employee,
+    method: 'CASH' | 'CARD',
+    amount: number,
+    invoiceId: string
+  ): Promise<void> {
+    return;
+  }
+
   // 1b. Equal Split Amount Settlement (Connected directly to Vault, Sales & Table Balance)
-  public async settleEqualSplitAmount(
+ public async settleEqualSplitAmount(
     tableId: string,
     amountToSettle: number,
     method: 'CASH' | 'CARD'
@@ -1262,19 +1298,42 @@ export class RestaurantPosService {
     }
 
     const currentTotal = Number(activeOrder.grandTotal ?? table.currentTotal ?? 0);
-    const settledAmount = Number(Math.min(currentTotal, Math.max(0, amountToSettle)).toFixed(2));
+
+    const guard = this.ensureOpenVaultForCheckout();
+    if (!guard.ok) {
+      this.requestOpenVaultModal(guard.reason);
+      return { success: false, remainingTotal: currentTotal };
+    }
+
+    const settledAmount = this.roundCents(Math.min(currentTotal, Math.max(0, amountToSettle)));
     if (settledAmount <= 0) {
       return { success: false, remainingTotal: currentTotal };
     }
 
-    const remainingTotal = Number(Math.max(0, currentTotal - settledAmount).toFixed(2));
+    const remainingTotal = this.roundCents(Math.max(0, currentTotal - settledAmount));
     const targetVault = await this.resolveTargetVaultForCheckout(currentEmp);
     const { tenantId, storeId } = this.getActiveTenantAndStore();
     const nowIso = new Date().toISOString();
 
-    const subtotalNet = Number((settledAmount / 1.13).toFixed(2));
-    const totalTax = Number((settledAmount - subtotalNet).toFixed(2));
+    const activeItems = (activeOrder.items || []).filter(i => i.status !== 'VOIDED');
+    const itemsGross = activeItems.reduce(
+      (sum, i) => sum + (Number(i.finalItemPrice ?? i.unitPrice ?? 0) * Number(i.quantity || 1)),
+      0
+    );
+    const itemsNet = activeItems.reduce((sum, i) => {
+      const gross = Number(i.finalItemPrice ?? i.unitPrice ?? 0) * Number(i.quantity || 1);
+      const rate = Number(i.taxRate ?? 13);
+      return sum + gross / (1 + rate / 100);
+    }, 0);
+    const ratio = itemsGross > 0 ? settledAmount / itemsGross : 1;
+    const subtotalNet = this.roundCents(itemsNet * ratio);
+    const totalTax = this.roundCents(settledAmount - subtotalNet);
     const parsedTableNum = Number(table.number ?? table.tableNumber ?? 0);
+    const isTakeaway =
+      table.id === 'takeaway-counter' ||
+      String(table.id || '').endsWith('takeaway-counter') ||
+      String(table.section || '').toUpperCase() === 'TAKEAWAY' ||
+      parsedTableNum === 99;
 
     const saleRecord: SaleRecord = {
       id: `SALE-SPLIT-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1290,8 +1349,13 @@ export class RestaurantPosService {
       totalTax,
       grandTotal: settledAmount,
       timestamp: nowIso,
-      items: (activeOrder.items || []).filter(i => i.status !== 'VOIDED')
-    };
+      items: [],
+      ...(targetVault?.id ? { vaultId: targetVault.id } : {}),
+      ...(targetVault?.shiftLogId ? { shiftLogId: targetVault.shiftLogId } : {}),
+      serviceType: isTakeaway ? 'TAKEAWAY' : 'DINE_IN',
+      mydataInvoiceType: isTakeaway ? '11.1' : '11.2',
+      mydataIncomeClassification: isTakeaway ? 'category1_1' : 'category1_3'
+    } as SaleRecord;
 
     try {
       if (this.db) {
@@ -1301,25 +1365,35 @@ export class RestaurantPosService {
 
       if (remainingTotal <= 0.01) {
         if (activeOrder.items) {
-          activeOrder.items.forEach(orderItem => {
-            const matchingProd = this.products().find(p => p.id === orderItem.productId);
-            if (matchingProd) {
-              this.deductRecipeIngredients(matchingProd, orderItem.quantity);
-            }
-          });
+          activeOrder.items
+            .filter(orderItem => orderItem.status !== 'VOIDED')
+            .forEach(orderItem => {
+              const matchingProd = this.products().find(p => p.id === orderItem.productId);
+              if (matchingProd) {
+                this.deductRecipeIngredients(matchingProd, orderItem.quantity);
+              }
+            });
         }
 
         // Explicitly clears activeOrder: null and status: 'FREE' in Firestore
         await this.tableOrderService.clearTableWithoutSale(tableId);
       } else {
+        const nextPaidSoFar = this.roundCents(
+          Number((activeOrder as any).amountPaidSoFar || 0) + settledAmount
+        );
+        const remRatio = itemsGross > 0 ? remainingTotal / itemsGross : 1;
+        const remNet = this.roundCents(itemsNet * remRatio);
+        const remTax = this.roundCents(remainingTotal - remNet);
+
         await this.tableOrderService.updateTable(tableId, {
           currentTotal: remainingTotal,
           activeOrder: {
             ...activeOrder,
+            amountPaidSoFar: nextPaidSoFar,
             grandTotal: remainingTotal,
-            subtotalNet: Number((remainingTotal / 1.13).toFixed(2)),
-            totalTax: Number((remainingTotal - remainingTotal / 1.13).toFixed(2))
-          }
+            subtotalNet: remNet,
+            totalTax: remTax
+          } as any
         });
       }
 
@@ -1332,61 +1406,110 @@ export class RestaurantPosService {
       await this.issueAndPrintFiscalSale(saleRecord);
 
       return { success: true, remainingTotal };
-    } catch (err) {
-      console.error('Error settling equal split share:', err);
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.includes('NO_OPEN_VAULT')) {
+        this.requestOpenVaultModal('Δεν υπάρχει ανοιχτό ταμείο. Ανοίξτε νέο ταμείο πριν τη χρέωση.');      } else {
+        console.error('Error settling equal split share:', err);
+      }
       return { success: false, remainingTotal: currentTotal };
     }
   }
 
+  public ensureOpenVaultForCheckout(): { ok: boolean; reason?: string } {
+  const emp = this.currentEmployee();
+  if (!emp) {
+    return { ok: false, reason: 'Απαιτείται σύνδεση χρήστη πριν την ολοκλήρωση πώλησης.' };
+  }
+
+  const tenantId = this.tenantContext.currentTenantId();
+  const hasOpenVault = this.activeVaultSessions().some(
+    v =>
+      v.status === 'OPEN' &&
+      v.tenantId === tenantId &&
+      (v.waiterId === emp.id || v.waiterName === emp.name)
+  );
+
+  if (!hasOpenVault) {
+    return {
+      ok: false,
+      reason: 'Δεν υπάρχει ανοιχτό ταμείο. Ανοίξτε νέο ταμείο πριν τη χρέωση / πώληση.'
+    };
+  }
+
+  return { ok: true };
+}
+
   // 2. Full Table Settlement (Atomic Increment + Deductions)
   public async settleTablePayment(
     tableId: string,
-    paymentMethod: 'CASH' | 'CARD' | 'DEBT',
+    paymentMethod: 'CASH' | 'CARD',
     targetWaiterVaultId?: string
   ): Promise<void> {
     const currentEmp = this.currentEmployee();
-
     if (!currentEmp) {
       alert('⚠️ Δεν υπάρχει συνδεδεμένος χρήστης. Παρακαλώ συνδεθείτε.');
       this.logoutEmployee();
       return;
     }
 
+    const guard = this.ensureOpenVaultForCheckout();
+    if (!guard.ok) {
+      this.requestOpenVaultModal(guard.reason);
+      return;
+    }
+
     const table = this.tables().find(t => t.id === tableId);
     const activeOrder = table?.activeOrder;
 
-    if (activeOrder && activeOrder.items) {
-      const unsentItems = activeOrder.items.filter(item => item.status === 'PENDING');
-      if (unsentItems.length > 0) {
-        alert(`⚠️ Υπάρχουν ${unsentItems.length} προϊόντα που δεν έχουν σταλεί στην κουζίνα!`);
+    if (activeOrder?.items?.some(item => item.status === 'PENDING')) {
+      const unsentCount = activeOrder.items.filter(item => item.status === 'PENDING').length;
+      alert(`⚠️ Υπάρχουν ${unsentCount} προϊόντα που δεν έχουν σταλεί στην κουζίνα!`);
+      return;
+    }
+
+    let targetVault: WaiterVaultSession;
+    try {
+      targetVault = await this.resolveTargetVaultForCheckout(currentEmp, targetWaiterVaultId);
+    } catch (err: any) {
+      if (String(err?.message || '').includes('NO_OPEN_VAULT')) {
+        this.requestOpenVaultModal('Δεν υπάρχει ανοιχτό ταμείο. Ανοίξτε νέο ταμείο πριν τη χρέωση.');
         return;
       }
+      throw err;
     }
 
-    const targetVault = await this.resolveTargetVaultForCheckout(currentEmp, targetWaiterVaultId);
-
-    if (activeOrder && activeOrder.items) {
-      activeOrder.items.forEach(orderItem => {
-        const matchingProd = this.products().find(p => p.id === orderItem.productId);
-        if (matchingProd) {
-          this.deductRecipeIngredients(matchingProd, orderItem.quantity);
+    return this.tableOrderService.settleTablePayment(
+      tableId,
+      paymentMethod,
+      currentEmp,
+      async (sale) => {
+        if (activeOrder?.items) {
+          activeOrder.items.forEach(orderItem => {
+            const matchingProd = this.products().find(p => p.id === orderItem.productId);
+            if (matchingProd) {
+              this.deductRecipeIngredients(matchingProd, orderItem.quantity);
+            }
+          });
         }
-      });
-    }
 
-    return this.tableOrderService.settleTablePayment(tableId, paymentMethod, currentEmp, async (sale) => {
-      await this.creditVaultAmount(targetVault, currentEmp, paymentMethod, sale.grandTotal || 0, sale.id);
+        await this.creditVaultAmount(targetVault, currentEmp, paymentMethod, sale.grandTotal || 0, sale.id);
 
-      this.logAudit(
-        'PAYMENT_RECEIVED',
-        `Εξόφληση €${sale.grandTotal.toFixed(2)} (${paymentMethod}) - Τραπέζι #${sale.tableNumber} [Ταμείο: ${targetVault.waiterName}]`,
-        sale.tableNumber
-      );
-      await this.issueAndPrintFiscalSale(sale);
-    });
+        this.logAudit(
+          'PAYMENT_RECEIVED',
+          `Εξόφληση €${sale.grandTotal.toFixed(2)} (${paymentMethod}) - Τραπέζι #${sale.tableNumber} [Ταμείο: ${targetVault.waiterName}]`,
+          sale.tableNumber
+        );
+        await this.issueAndPrintFiscalSale(sale);
+      },
+      { vaultId: targetVault.id, shiftLogId: targetVault.shiftLogId }
+    );
   }
 
-  public async clearTableForB2BInvoice(tableId: string): Promise<void> {
+  public async clearTableForB2BInvoice(
+    tableId: string,
+    paymentMethod: 'CASH' | 'CARD' = 'CARD'
+  ): Promise<void> {
     const currentEmp = this.currentEmployee();
     if (!currentEmp) {
       alert('⚠️ Δεν υπάρχει συνδεδεμένος χρήστης. Παρακαλώ συνδεθείτε.');
@@ -1396,8 +1519,9 @@ export class RestaurantPosService {
 
     const table = this.tables().find(t => t.id === tableId);
     const activeOrder = table?.activeOrder;
+    const invoiceTotal = this.roundCents(activeOrder?.grandTotal ?? table?.currentTotal ?? 0);
+    const targetVault = await this.resolveTargetVaultForCheckout(currentEmp);
 
-    // 1. Deduct stock/recipe ingredients since the items were served
     if (activeOrder?.items) {
       activeOrder.items
         .filter(item => item.status !== 'VOIDED')
@@ -1409,106 +1533,167 @@ export class RestaurantPosService {
         });
     }
 
-    // 2. Delegate table reset to tableOrderService (no B2C sale / no Z-Report entry)
+    if (invoiceTotal > 0) {
+      await this.creditVaultAmount(
+        targetVault,
+        currentEmp,
+        paymentMethod,
+        invoiceTotal,
+        `B2B-${activeOrder?.orderId || tableId}`,
+        'B2B'
+      );
+    }
+
     await this.tableOrderService.clearTableWithoutSale(tableId);
 
-    // 3. Record audit trail
     this.logAudit(
       'B2B_INVOICE_HANDOFF',
-      `Αποστολή στο Maranth Timologio (B2B) €${Number(activeOrder?.grandTotal || table?.currentTotal || 0).toFixed(2)} - Τραπέζι #${table?.number || table?.tableNumber || tableId}`,
+      `Αποστολή στο Maranth Timologio (B2B) €${invoiceTotal.toFixed(2)} (${paymentMethod}) - Τραπέζι #${table?.number || table?.tableNumber || tableId}`,
       Number(table?.number || table?.tableNumber || 0)
     );
   }
 
-  public closeDayAndGenerateZReport(): DailyZReportSnapshot & {
-    alp11_1Total?: number;
-    apy11_2Total?: number;
-    alp11_1Count?: number;
-    apy11_2Count?: number;
-  } {
-    const emp = this.currentEmployee();
-    const { tenantId, storeId } = this.getActiveTenantAndStore();
-    const vat = this.vatBreakdown();
-    const activeWindow = this.currentWindowSales();
-    const nowIso = new Date().toISOString();
-    const dateDisplay = new Date().toLocaleDateString('el-GR');
-
-    const totalCash = activeWindow.reduce(
-      (sum, s) => sum + (s.paymentMethod === 'CASH' ? (s.grandTotal || 0) : 0),
-      0
-    );
-    const totalCard = activeWindow.reduce(
-      (sum, s) => sum + (s.paymentMethod === 'CARD' ? (s.grandTotal || 0) : 0),
-      0
-    );
-
+  public computeMyDataReportBreakdown(
+    sales: ReadonlyArray<Record<string, any>> = this.currentWindowSales() as any[]
+  ): MyDataReportBreakdown {
+    let totalCash = 0;
+    let totalCard = 0;
     let alp11_1Total = 0;
     let alp11_1Count = 0;
     let apy11_2Total = 0;
     let apy11_2Count = 0;
 
-    for (const sale of activeWindow) {
-      const explicitType = (sale as any).mydataInvoiceType;
+    for (const sale of sales) {
+      const gross = Number(sale['grandTotal'] || 0);
+      const method = sale['paymentMethod'];
+
+      if (method === 'CASH') {
+        totalCash += gross;
+      } else if (method === 'CARD') {
+        totalCard += gross;
+      } else if (method === 'SPLIT') {
+        totalCash += Number(sale['cashAmount'] ?? sale['splitCash'] ?? 0);
+        totalCard += Number(sale['cardAmount'] ?? sale['splitCard'] ?? 0);
+      }
+
+      const explicitType = sale['mydataInvoiceType'];
+      const tableNumber = sale['tableNumber'];
+      const serviceType = sale['serviceType'];
       const isTakeaway =
         explicitType === '11.1' ||
-        (sale as any).serviceType === 'TAKEAWAY' ||
-        String(sale.tableNumber || '').toUpperCase() === 'TAKEAWAY' ||
-        String(sale.tableNumber || '') === '99';
+        serviceType === 'TAKEAWAY' ||
+        String(tableNumber || '').toUpperCase() === 'TAKEAWAY' ||
+        String(tableNumber || '') === '99';
 
       if (isTakeaway) {
-        alp11_1Total += sale.grandTotal || 0;
+        alp11_1Total += gross;
         alp11_1Count++;
       } else {
-        apy11_2Total += sale.grandTotal || 0;
+        apy11_2Total += gross;
         apy11_2Count++;
       }
     }
 
-    const snapshot: DailyZReportSnapshot & {
-      alp11_1Total?: number;
-      apy11_2Total?: number;
-      alp11_1Count?: number;
-      apy11_2Count?: number;
-    } = {
-      id: `Z-REPORT-${Date.now()}`,
-      tenantId: emp?.tenantId || tenantId,
-      storeId: emp?.storeId || storeId,
-      dateStr: dateDisplay,
-      timestamp: nowIso,
-      closedByEmployeeId: emp?.id || 'SYSTEM',
-      closedByEmployeeName: emp?.name || 'Manager',
+    return {
       totalCash: Number(totalCash.toFixed(2)),
       totalCard: Number(totalCard.toFixed(2)),
-      totalGrossRevenue: vat.totalGross,
-      net13: vat.net13,
-      vat13: vat.vat13,
-      net24: vat.net24,
-      vat24: vat.vat24,
-      totalNetRevenue: vat.totalNet,
-      totalVatLiability: vat.totalVat,
       alp11_1Total: Number(alp11_1Total.toFixed(2)),
       alp11_1Count,
       apy11_2Total: Number(apy11_2Total.toFixed(2)),
       apy11_2Count
     };
+  }
 
-    if (this.db) {
-      setDoc(doc(this.db, 'z_reports', snapshot.id), cleanUndefined(snapshot)).catch((err) => {
-        console.error('Error saving Z-Report:', err);
-      });
+  public async closeDayAndGenerateZReport(): Promise<
+  DailyZReportSnapshot & {
+    alp11_1Total?: number;
+    apy11_2Total?: number;
+    alp11_1Count?: number;
+    apy11_2Count?: number;
+  }
+> {
+  const emp = this.currentEmployee();
+  const { tenantId } = this.getActiveTenantAndStore();
+  const scopedTenantId = (emp?.tenantId || tenantId).trim();
+  const vat = this.vatBreakdown();
+  const activeWindow = this.currentWindowSales();
+  const nowIso = new Date().toISOString();
+  const dateDisplay = new Date().toLocaleDateString('el-GR');
+
+  let totalCash = 0;
+  let totalCard = 0;
+  let alp11_1Total = 0;
+  let alp11_1Count = 0;
+  let apy11_2Total = 0;
+  let apy11_2Count = 0;
+
+  for (const sale of activeWindow) {
+    const gross = Number(sale.grandTotal || 0);
+    const saleAny = sale as any;
+
+    if (sale.paymentMethod === 'CASH') {
+      totalCash += gross;
+    } else if (sale.paymentMethod === 'CARD') {
+      totalCard += gross;
+    } else if (sale.paymentMethod === 'SPLIT') {
+      totalCash += Number(saleAny.cashAmount ?? saleAny.splitCash ?? 0);
+      totalCard += Number(saleAny.cardAmount ?? saleAny.splitCard ?? 0);
     }
 
-    this.zReports.update(list => [snapshot, ...list]);
-    this.logAudit(
-      'Z_REPORT_CLOSED',
-      `Έκδοση Z-Report. Τζίρος: €${snapshot.totalGrossRevenue.toFixed(2)} (11.1 ΑΛΠ: €${snapshot.alp11_1Total?.toFixed(2)} | 11.2 ΑΠΥ: €${snapshot.apy11_2Total?.toFixed(2)})`
-    );
+    const explicitType = saleAny.mydataInvoiceType;
+    const isTakeaway =
+      explicitType === '11.1' ||
+      saleAny.serviceType === 'TAKEAWAY' ||
+      String(sale.tableNumber || '').toUpperCase() === 'TAKEAWAY' ||
+      String(sale.tableNumber || '') === '99';
 
-    // Close all remaining WORKING and PAUSED shifts when the Manager finalizes the Z-Report
-    void this.authShiftService.closeAllActiveShifts();
-
-    return snapshot;
+    if (isTakeaway) {
+      alp11_1Total += gross;
+      alp11_1Count++;
+    } else {
+      apy11_2Total += gross;
+      apy11_2Count++;
+    }
   }
+
+  const myData = this.computeMyDataReportBreakdown(activeWindow);
+
+const snapshot = {
+  id: `Z-REPORT-${Date.now()}`,
+  tenantId: scopedTenantId,
+  storeId: scopedTenantId,
+  dateStr: dateDisplay,
+  timestamp: nowIso,
+  closedByEmployeeId: emp?.id || 'SYSTEM',
+  closedByEmployeeName: emp?.name || 'Manager',
+  totalCash: myData.totalCash,
+  totalCard: myData.totalCard,
+  totalGrossRevenue: vat.totalGross,
+  net13: vat.net13,
+  vat13: vat.vat13,
+  net24: vat.net24,
+  vat24: vat.vat24,
+  totalNetRevenue: vat.totalNet,
+  totalVatLiability: vat.totalVat,
+  alp11_1Total: myData.alp11_1Total,
+  alp11_1Count: myData.alp11_1Count,
+  apy11_2Total: myData.apy11_2Total,
+  apy11_2Count: myData.apy11_2Count
+};
+
+  if (this.db) {
+    await setDoc(doc(this.db, 'z_reports', snapshot.id), cleanUndefined(snapshot));
+  }
+
+  this.zReports.update(list => {
+  const map = new Map(list.map(item => [item.id, item]));
+  map.set(snapshot.id, snapshot);
+  return Array.from(map.values());
+});
+
+  await this.authShiftService.closeAllActiveShifts();
+  return snapshot;
+}
 
   // Safe Guarded Reset
   public async resetDatabaseToDefaults(): Promise<void> {
@@ -1555,19 +1740,25 @@ export class RestaurantPosService {
   // Audit Logging
   public logAudit(action: string, details: string, tableContext?: string | number | any): void {
     const emp = this.currentEmployee();
-    const { tenantId, storeId } = this.getActiveTenantAndStore();
+    const { tenantId } = this.getActiveTenantAndStore();
+    const scopedTenantId = (emp?.tenantId || tenantId).trim();
 
     let resolvedTableNumber: string | number | undefined = undefined;
     if (typeof tableContext === 'string' || typeof tableContext === 'number') {
       resolvedTableNumber = tableContext;
     } else if (tableContext && typeof tableContext === 'object') {
-      resolvedTableNumber = tableContext.tableNumber ?? tableContext.number ?? tableContext.id;
+      const idMatch = String(tableContext.id || '').match(/_t(\d+)$/i)?.[1];
+      const rawNum = Number(tableContext.tableNumber ?? tableContext.number ?? idMatch);
+      resolvedTableNumber =
+        Number.isFinite(rawNum) && rawNum > 0
+          ? rawNum
+          : (tableContext.tableNumber ?? tableContext.number ?? tableContext.id);
     }
 
     const newLog: AuditLog = {
       id: `AUDIT-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      tenantId: emp?.tenantId || tenantId,
-      storeId: emp?.storeId || storeId,
+      tenantId: scopedTenantId,
+      storeId: scopedTenantId,
       timestamp: new Date().toISOString(),
       employeeId: emp?.id || 'SYSTEM',
       employeeName: emp?.name || 'Σύστημα',
@@ -1576,8 +1767,12 @@ export class RestaurantPosService {
       details
     };
 
+    this.auditLogs.update(list => [newLog, ...list]);
+
     if (this.db) {
-      setDoc(doc(this.db, 'auditLogs', newLog.id), cleanUndefined(newLog)).catch(() => {});
+      setDoc(doc(this.db, 'auditLogs', newLog.id), cleanUndefined(newLog)).catch((err) => {
+        console.error('[AuditLog] Failed to persist log:', err);
+      });
     }
   }
 
@@ -1666,7 +1861,7 @@ export class RestaurantPosService {
 
       const tx = await this.fiscalSync.processSale({
         localOrderId: sale.id,
-        storeCode: sale.storeId || 'store-1',
+        storeCode: sale.storeId || 'coffee-shop-demo',
         timestamp: Date.now(),
         fiscalMode: (isExs2Mode ? 'FISCAL_EXS2' : 'NONE') as any,
         receiptType,
@@ -1677,7 +1872,20 @@ export class RestaurantPosService {
       });
 
       if (!isExs2Mode) {
-        const tableLabel = isTakeaway ? 'Takeaway #99' : `Τραπέζι #${sale.tableNumber}`;
+        const rawTableNum = Number(sale.tableNumber);
+const parsedFromId = String(sale.tableId || '').match(/_t(\d+)$/i)?.[1];
+const resolvedTableNum =
+  Number.isFinite(rawTableNum) && rawTableNum > 0
+    ? rawTableNum
+    : parsedFromId
+      ? Number(parsedFromId)
+      : null;
+
+const tableLabel = isTakeaway
+  ? 'Takeaway #99'
+  : resolvedTableNum !== null
+    ? `Τραπέζι #${resolvedTableNum}`
+    : sale.tableId || 'Ταμείο';
         this.thermalPrinter.printFiscalReceipt(tx, tableLabel, sale.waiterName);
       }
     } finally {
@@ -1706,32 +1914,32 @@ export class RestaurantPosService {
   }
 
   public async ensureTakeawayTableExists(targetStoreId?: string): Promise<Table> {
-    const { tenantId, storeId } = this.getActiveTenantAndStore();
-    const resolvedStoreId = targetStoreId || storeId;
+    const { tenantId, storeId } = this.tableOrderService.getActiveTenantAndStore();
+    const resolvedStoreId = targetStoreId?.trim() || storeId;
+    const takeawayId = this.tableOrderService.buildCanonicalTableId(resolvedStoreId, '99');
 
     const existing = this.tables().find(
       (t) =>
-        t.id === `${resolvedStoreId}_takeaway-counter` ||
-        t.id.endsWith('takeaway-counter') ||
-        t.zone === 'Takeaway' ||
-        String(t.number) === '99'
+        t.tenantId === tenantId &&
+        t.storeId === resolvedStoreId &&
+        (t.id === takeawayId || t.section === 'TAKEAWAY' || String(t.number) === '99')
     );
     if (existing) return existing;
 
-    const takeawayId = `${resolvedStoreId}_takeaway-counter`;
     const takeawayTable: Table = {
       id: takeawayId,
       tenantId,
       storeId: resolvedStoreId,
-      number: 99,
+      number: '99',
       tableNumber: '99',
-      name: 'Takeaway #99',
+      name: '🛍️ Takeaway / Πακέτο',
       zone: 'Takeaway',
       section: 'TAKEAWAY',
       seats: 1,
+      capacity: 1,
       status: 'FREE',
       currentTotal: 0
-    } as Table;
+    };
 
     // Optimistically add to local signal so order-terminal opens immediately
     this.tableOrderService.tables.update((list) => [
@@ -1740,9 +1948,11 @@ export class RestaurantPosService {
     ]);
 
     if (this.db) {
-      await setDoc(doc(this.db, 'tables', takeawayId), cleanUndefined(takeawayTable), { merge: true }).catch((err) => {
-        console.error('Error creating Takeaway #99 table:', err);
-      });
+      try {
+        await setDoc(doc(this.db, 'tables', takeawayId), takeawayTable, { merge: true });
+      } catch (err) {
+        console.error('[RestaurantPosService] Error creating takeaway table:', err);
+      }
     }
 
     return takeawayTable;
@@ -1848,6 +2058,7 @@ private async runOpenVaultTransaction(
     return newVault;
   });
 }
+
 
 
 }

@@ -43,7 +43,7 @@ export class AuthShiftService {
   private empSyncUnsub: Unsubscribe | null = null;
   private shiftSyncUnsub: Unsubscribe | null = null;
   private tenantSubUnsub: Unsubscribe | null = null;
-  public shiftWarningHours = signal<number>(0.1);
+  public shiftWarningHours = signal<number>(8);
 
   // --- STATE SIGNALS ---
   public employees = signal<Employee[]>([]);
@@ -68,8 +68,13 @@ export class AuthShiftService {
   });
 
   public activeStoreId = computed(() => {
-    return this.currentEmployee()?.storeId || this.tenantContext.currentStoreId();
-  });
+  return (
+    this.tenantContext.currentStoreId() ||
+    this.tenantContext.currentTenantId() ||
+    this.currentEmployee()?.storeId ||
+    ''
+  );
+});
 
   public canManageSystem = computed(() => {
     const role = (this.currentEmployee()?.role as string)?.toUpperCase();
@@ -442,7 +447,10 @@ public isApproachingShiftLimit = computed(() => {
 
     // 1. Check in-memory first (WORKING or PAUSED)
     const existingLocal = this.workShifts().find(
-      s => s.employeeId === scopedEmp.id && (s.status === 'WORKING' || s.status === 'PAUSED')
+      s =>
+        s.employeeId === scopedEmp.id &&
+        this.isActiveShiftStatus(s.status) &&
+        (!activeTenant || !s.tenantId || s.tenantId === activeTenant)
     );
 
     if (existingLocal) {
@@ -507,10 +515,19 @@ public isApproachingShiftLimit = computed(() => {
     this.router.navigate(['/t', slug, 'login'], { replaceUrl: true });
   }
 
-  public getEmployeeActiveShift(empId: string): WorkShiftLog | undefined {
+  private isActiveShiftStatus(status: WorkShiftLog['status']): boolean {
+    return status === 'WORKING' || status === 'PAUSED';
+  }
+
+  public getEmployeeActiveShift(empId: string, tenantId?: string): WorkShiftLog | undefined {
     if (!empId) return undefined;
+    const scopedTenantId = tenantId || this.tenantContext.currentTenantId();
+
     return this.workShifts().find(
-      s => (s.status === 'WORKING' || s.status === 'PAUSED') && s.employeeId === empId
+      s =>
+        this.isActiveShiftStatus(s.status) &&
+        s.employeeId === empId &&
+        (!scopedTenantId || !s.tenantId || s.tenantId === scopedTenantId)
     );
   }
 
@@ -562,10 +579,15 @@ public isApproachingShiftLimit = computed(() => {
 
     if (!activeShift) return;
 
+    const closedBreaks = (activeShift.breaks || []).map(b =>
+      !b.endedAt ? { ...b, endedAt: nowStr } : b
+    );
+
     const closedShift: WorkShiftLog = {
       ...activeShift,
       status: 'COMPLETED',
       clockOutTime: nowStr,
+      breaks: closedBreaks,
       notes: notes || 'Κλείσιμο βάρδιας',
       ...(financialSummary || {})
     };
@@ -585,28 +607,39 @@ public isApproachingShiftLimit = computed(() => {
 
   public async closeAllActiveShifts(): Promise<void> {
     const nowStr = new Date().toISOString();
-    const openShifts = this.workShifts().filter(
-      s => s.status === 'WORKING' || s.status === 'PAUSED'
-    );
+    const openShifts = this.workShifts().filter(s => this.isActiveShiftStatus(s.status));
+    const openIds = new Set(openShifts.map(s => s.id));
+
     this.workShifts.update(list =>
-      list.map(s => ({
-        ...s,
-        status: 'COMPLETED' as const,
-        clockOutTime: s.clockOutTime || nowStr,
-        notes: s.notes || 'Μαζικό κλείσιμο βάρδιας (Admin flush)'
-      }))
+      list.map(s => {
+        if (!openIds.has(s.id)) return s;
+        const closedBreaks = (s.breaks || []).map(b =>
+          !b.endedAt ? { ...b, endedAt: nowStr } : b
+        );
+        return {
+          ...s,
+          status: 'COMPLETED' as const,
+          clockOutTime: s.clockOutTime || nowStr,
+          breaks: closedBreaks,
+          notes: s.notes || 'Μαζικό κλείσιμο βάρδιας (Admin flush)'
+        };
+      })
     );
     this.activeWorkShift.set(null);
 
     if (this.db) {
       for (const shift of openShifts) {
+        const closedBreaks = (shift.breaks || []).map(b =>
+          !b.endedAt ? { ...b, endedAt: nowStr } : b
+        );
         try {
           await setDoc(
             doc(this.db, 'shifts', shift.id),
             cleanUndefined({
               ...shift,
               status: 'COMPLETED',
-              clockOutTime: nowStr
+              clockOutTime: shift.clockOutTime || nowStr,
+              breaks: closedBreaks
             }),
             { merge: true }
           );
@@ -719,52 +752,54 @@ public isApproachingShiftLimit = computed(() => {
     }
   }
 
-  public getInitialStoreEmployees(tenantId: string, storeId: string): Employee[] {
-    const isDemo = normalizeKey(tenantId) === 'coffeeshopdemo';
+  public getInitialStoreEmployees(tenantId: string, storeId?: string): Employee[] {
+  const scopedTenantId = tenantId.trim();
+  const isDemo = normalizeKey(scopedTenantId) === 'coffeeshopdemo';
 
-    if (isDemo) {
-      return [
-        {
-          id: `emp_demo_9999`,
-          name: 'Demo Διαχειριστής (9999)',
-          pin: '9999',
-          pinCode: '9999',
-          role: 'MANAGER',
-          hourlyRate: 10.0,
-          isActive: true,
-          active: true,
-          tenantId: 'coffee-shop-demo',
-          storeId: 'store-1'
-        },
-        {
-          id: `emp_demo_1234`,
-          name: 'Demo Barista (1234)',
-          pin: '1234',
-          pinCode: '1234',
-          role: 'WAITER',
-          hourlyRate: 6.5,
-          isActive: true,
-          active: true,
-          tenantId: 'coffee-shop-demo',
-          storeId: 'store-1'
-        }
-      ];
-    }
-
-    // Default for Beach Bar or any new tenant:
+  if (isDemo) {
     return [
       {
-        id: `emp_${normalizeKey(tenantId)}_1111`,
-        name: 'Υπεύθυνος Καταστήματος (1111)',
-        pin: '1111',
-        pinCode: '1111',
+        id: 'emp_demo_9999',
+        name: 'Demo Διαχειριστής (9999)',
+        pin: '9999',
+        pinCode: '9999',
         role: 'MANAGER',
         hourlyRate: 10.0,
         isActive: true,
         active: true,
-        tenantId,
-        storeId
+        tenantId: scopedTenantId,
+        storeId: scopedTenantId
+      },
+      {
+        id: 'emp_demo_1234',
+        name: 'Demo Barista (1234)',
+        pin: '1234',
+        pinCode: '1234',
+        role: 'WAITER',
+        hourlyRate: 6.5,
+        isActive: true,
+        active: true,
+        tenantId: scopedTenantId,
+        storeId: scopedTenantId
       }
     ];
   }
+
+  const fallbackStoreId = (storeId || scopedTenantId).trim();
+
+  return [
+    {
+      id: `emp_${normalizeKey(scopedTenantId)}_1111`,
+      name: 'Υπεύθυνος Καταστήματος (1111)',
+      pin: '1111',
+      pinCode: '1111',
+      role: 'MANAGER',
+      hourlyRate: 10.0,
+      isActive: true,
+      active: true,
+      tenantId: scopedTenantId,
+      storeId: fallbackStoreId
+    }
+  ];
+}
 }

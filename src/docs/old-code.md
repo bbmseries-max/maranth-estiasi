@@ -146,7 +146,7 @@ export interface Employee {
 
     public async settleTablePayment(
     tableId: string, 
-    paymentMethod: 'CASH' | 'CARD' | 'DEBT',
+    paymentMethod: 'CASH' | 'CARD',
     targetWaiterVaultId?: string
   ): Promise<void> {
     const currentEmp = this.currentEmployee();

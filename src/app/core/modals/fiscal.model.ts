@@ -21,7 +21,7 @@ export interface FiscalTransaction {
   timestamp: number;
   fiscalMode: FiscalMode;
   receiptType: FiscalDocumentType;
-  paymentMethod: 'CASH' | 'CARD' | 'DEBT' | 'SPLIT';
+  paymentMethod: 'CASH' | 'CARD' | 'SPLIT';
   totalGross: number;
   vatAmounts: FiscalVatLine[];
   items: FiscalItemLine[];

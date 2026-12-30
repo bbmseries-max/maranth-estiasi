@@ -44,3 +44,12 @@ export interface ShiftZReport {
     closedAt: string;
   }>;
 }
+
+export interface MyDataReportBreakdown {
+  totalCash: number;
+  totalCard: number;
+  alp11_1Total: number;
+  alp11_1Count: number;
+  apy11_2Total: number;
+  apy11_2Count: number;
+}

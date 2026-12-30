@@ -126,6 +126,27 @@ export class StaffManagementComponent {
       ) && s.status === 'OPEN'
     );
 
+    const tenantId =
+  employee.tenantId ||
+  this.authShiftService.activeTenantId() ||
+  this.posService.tenantContext.currentTenantId();
+
+if (!session) {
+  session = {
+    id: `VAULT-${employee.id}-${Date.now()}`,
+    tenantId,
+    storeId: tenantId,
+    shiftLogId: `SHIFT-${employee.id}-${Date.now()}`,
+    waiterId: employee.id,
+    waiterName: employee.name,
+    openedAt: new Date().toISOString(),
+    startingFloat: 0.00,
+    cashCollected: 0.00,
+    cardCollected: 0.00,
+    status: 'OPEN'
+  };
+}
+
     if (!session) {
       session = allSessions.find(
         s => (

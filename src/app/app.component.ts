@@ -81,11 +81,14 @@ export class AppComponent implements OnInit {
     const current = this.authShiftService.currentEmployee();
     if (!current?.id) return;
 
-    const confirmed = confirm('Είστε σίγουρος ότι θέλετε να κλείσετε τη βάρδια σας και να αποσυνδεθείτε;');
+    const confirmed = confirm(
+      'Είστε σίγουρος ότι θέλετε να κλείσετε τη βάρδια σας και να αποσυνδεθείτε;'
+    );
     if (!confirmed) return;
 
+    let closedOk = false;
+
     try {
-      // Strict matching: Only match open vaults belonging to this employee and current tenant
       const activeVaults = this.posService.activeVaultSessions();
       const myOpenVault = activeVaults.find(
         v => v.waiterId === current.id && v.status === 'OPEN'
@@ -98,15 +101,15 @@ export class AppComponent implements OnInit {
 
         const cashHandedStr = prompt(
           `👛 Κλείσιμο Ταμείου (${current.name})\n` +
-          `Αρχικό Ταμείο: €${startingFloat.toFixed(2)}\n` +
-          `Εισπράξεις Μετρητών: €${cashCollected.toFixed(2)}\n` +
-          `Αναμενόμενα Μετρητά: €${expectedCash.toFixed(2)}\n\n` +
-          'Εισάγετε το τελικό ποσό μετρητών προς παράδοση:',
+            `Αρχικό Ταμείο: €${startingFloat.toFixed(2)}\n` +
+            `Εισπράξεις Μετρητών: €${cashCollected.toFixed(2)}\n` +
+            `Αναμενόμενα Μετρητά: €${expectedCash.toFixed(2)}\n\n` +
+            'Εισάγετε το τελικό ποσό μετρητών προς παράδοση:',
           expectedCash.toFixed(2)
         );
 
         if (cashHandedStr === null) {
-          return; // Explicit cancelation by user
+          return; // Explicit cancellation by user
         }
 
         const cashHanded = parseFloat(cashHandedStr);
@@ -115,24 +118,35 @@ export class AppComponent implements OnInit {
           return;
         }
 
-        // Delegate final closing calculation to service (which must be backed by server-side verification)
+        const variance = Number((cashHanded - expectedCash).toFixed(2));
+
         await this.posService.closeWaiterVaultSession({
           ...myOpenVault,
           closedAt: new Date().toISOString(),
-          cashHandedOver: cashHanded
+          expectedCash,
+          cashHandedOver: cashHanded,
+          cashVariance: variance,
+          status: 'CLOSED'
         });
+      } else {
+        await this.authShiftService.clockOutEmployeeShift(
+          current.id,
+          `Έξοδος υπαλλήλου (${current.name})`
+        );
       }
 
-      await this.authShiftService.clockOutEmployeeShift(current.id, `Έξοδος υπαλλήλου (${current.name})`);
-    } catch (error) {
+      closedOk = true;
+    } catch (error: any) {
       console.error('Error during shift teardown:', error);
-      alert('Παρουσιάστηκε σφάλμα κατά το κλείσιμο της βάρδιας.');
+      const code = error?.code ? ` (${error.code})` : '';
+      alert(`Παρουσιάστηκε σφάλμα κατά το κλείσιμο της βάρδιας${code}.`);
       return;
-    } finally {
-      // Ensure logout occurs if shift operations succeeded or clean teardown is required
+    }
+
+    if (closedOk) {
       this.posService.logoutEmployee();
       this.authShiftService.logoutEmployee();
-      this.router.navigate(['/login'], { replaceUrl: true });
+      await this.router.navigate(['/login'], { replaceUrl: true });
     }
   }
 

@@ -1,19 +1,19 @@
 // src/app/features/reports/shift-reports.component.ts
 
 import { Component, inject, signal, computed, OnInit, OnDestroy, ChangeDetectionStrategy, ChangeDetectorRef } from '@angular/core';
-import { CommonModule, DatePipe, CurrencyPipe } from '@angular/common';
+import { CommonModule, DatePipe } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { VaultClosureModalComponent } from '../staff/components/vault-closure-modal/vault-closure-modal.component';
 import { AuthShiftService } from '../../core/services/auth-shift.service';
 import { RestaurantPosService } from '../../core/services/restaurant-pos.service';
 import { ThermalPrinterService } from '../../core/services/thermal-printer.service';
-import { 
-  AuditLog, 
-  WorkShiftLog, 
+import {
+  WorkShiftLog,
   WaiterVaultSession,
   DailyZReportSnapshot,
-  Employee 
+  MyDataReportBreakdown,
+  Employee
 } from '../../core/modals/restaurant-pos.modals';
 
 @Component({
@@ -33,7 +33,28 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
     this.activeVaults().filter(v => v.status === 'OPEN').length
   );
 
-  public canCloseDay = computed(() => this.openVaultCount() === 0);
+  public async closeAllOpenVaults(): Promise<void> {
+    await this.posService.closeAllOpenVaults();
+    this.cdr.markForCheck();
+  }
+
+  public hasUnclosedTurnover = computed(() =>
+  this.totalGrossSales() > 0 ||
+  this.totalCashInVaults() > 0 ||
+  this.totalCardInVaults() > 0
+);
+
+public hasClosedToday = computed(() => {
+  const today = new Date().toLocaleDateString('el-GR');
+  return this.posService.zReports().some(z => z.dateStr === today);
+});
+
+public canCloseDay = computed(
+  () =>
+    this.openVaultCount() === 0 &&
+    !this.isClosingDay() &&
+    this.hasUnclosedTurnover()
+);
 
   public totalVarianceInWindow = computed(() =>
     Number(
@@ -60,8 +81,18 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
   public totalCardInVaults = computed(() => this.posService.totalDailyCardInVaults());
   public totalStartingFloats = computed(() => this.posService.totalDailyStartingFloats());
   public totalGrossSales = computed(() => this.posService.totalDailyGrossSales());
-
+  public isClosingDay = signal(false);
   private timerInterval: any;
+
+  public floatInput = signal<number>(50);
+
+public selectPresetFloat(amount: number): void {
+  this.floatInput.set(amount);
+}
+
+public async submitStartVault(): Promise<void> {
+  await this.posService.confirmOpenVaultWithFloat(this.floatInput());
+}
 
   ngOnInit(): void {
     const currentEmp = this.posService.currentEmployee();
@@ -77,6 +108,50 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     if (this.timerInterval) clearInterval(this.timerInterval);
+  }
+
+  public async closeBusinessDay(): Promise<void> {
+    if (this.isClosingDay()) return;
+
+    const openCount = this.openVaultCount();
+    if (openCount > 0) {
+      alert(
+        `⚠️ Υπάρχουν ακόμη ${openCount} ανοιχτά ταμεία σερβιτόρων. Κλείστε τα πρώτα πριν το τελικό Κλείσιμο Ημέρας.`
+      );
+      return;
+    }
+
+    if (this.hasClosedToday()) {
+  const reprintOk = confirm(
+    '⚠️ Έχει ήδη εκδοθεί Z-Report για σήμερα. Θέλετε να εκδώσετε δεύτερο;'
+  );
+  if (!reprintOk) return;
+}
+
+    const confirmed = confirm(
+      `Κλείσιμο Ημέρας (Συγκεντρωτικό - Μη Φορολογικό);\n\n` +
+      `• Μετρητά: €${this.totalCashInVaults().toFixed(2)}\n` +
+      `• Κάρτες: €${this.totalCardInVaults().toFixed(2)}\n` +
+      `• Διαφορά Ταμείων: €${this.totalVarianceInWindow().toFixed(2)}`
+    );
+    if (!confirmed) return;
+
+    this.isClosingDay.set(true);
+    try {
+      const snapshot = await this.posService.closeDayAndGenerateZReport();
+      try {
+        this.printSnapshotZReport(snapshot);
+      } catch (printErr) {
+        console.warn('Printer offline during day close:', printErr);
+      }
+      this.cdr.markForCheck();
+    } catch (err) {
+      console.error('Error closing business day:', err);
+      alert('Σφάλμα κατά το κλείσιμο της ημέρας. Δοκιμάστε ξανά.');
+    } finally {
+      this.isClosingDay.set(false);
+      this.cdr.markForCheck();
+    }
   }
 
   public getShiftForEmployee(empId: string): WorkShiftLog | undefined {
@@ -125,7 +200,9 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
     const vault = this.closingVault();
     if (!vault || vault.id !== event.vaultId) return;
 
-    const expected = Number(((vault.startingFloat || 0) + (vault.cashCollected || 0)).toFixed(2));
+    const expected = Number(
+      ((vault.startingFloat || 0) + (vault.cashCollected || 0)).toFixed(2)
+    );
 
     try {
       this.printVaultReceipt(vault, event.countedCash);
@@ -142,13 +219,13 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
       status: 'CLOSED'
     };
 
-    await this.posService.closeWaiterVaultSession(closedVault);
-
-    if (vault.waiterId) {
-      await this.authShiftService.clockOutEmployeeShift(
-        vault.waiterId,
-        `Κλείσιμο ταμείου/βάρδιας - Παραδόθηκαν: €${event.countedCash.toFixed(2)}`
-      );
+    try {
+      await this.posService.closeWaiterVaultSession(closedVault);
+    } catch (err: any) {
+      console.error('Vault close failed:', err);
+      const code = err?.code ? ` (${err.code})` : '';
+      alert(`Αποτυχία κλεισίματος ταμείου${code}. Το ταμείο παραμένει ανοιχτό.`);
+      return;
     }
 
     // Log out when closing own vault, except for MANAGER so they can finish closing the business day
@@ -168,33 +245,39 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
     this.cdr.markForCheck();
   }
 
-  public closeBusinessDay(): void {
-  const openCount = this.openVaultCount();
-  if (openCount > 0) {
-    alert(`⚠️ Υπάρχουν ακόμη ${openCount} ανοιχτά ταμεία σερβιτόρων. Κλείστε τα πρώτα πριν το τελικό Κλείσιμο Ημέρας.`);
-    return;
-  }
+  public async printCurrentXReport(): Promise<void> {
+  const vat = this.posService.vatBreakdown();
+  const myData = this.posService.computeMyDataReportBreakdown();
+  const emp = this.posService.currentEmployee();
 
-  if (confirm(
-    `Κλείσιμο Ημέρας (Συγκεντρωτικό - Μη Φορολογικό);\n\n` +
-    `• Μετρητά: €${this.totalCashInVaults().toFixed(2)}\n` +
-    `• Κάρτες: €${this.totalCardInVaults().toFixed(2)}\n` +
-    `• Διαφορά Ταμείων: €${this.totalVarianceInWindow().toFixed(2)}`
-  )) {
-    try {
-      const snapshot = this.posService.closeDayAndGenerateZReport();
-      try {
-        this.printSnapshotZReport(snapshot);
-      } catch (printErr) {
-        console.warn('Printer offline during day close:', printErr);
-      }
-      this.cdr.markForCheck();
-    } catch (err) {
-      console.error('Error closing business day:', err);
-      alert('Σφάλμα κατά το κλείσιμο της ημέρας. Δοκιμάστε ξανά.');
-    }
-  }
+  const snapshot: DailyZReportSnapshot & MyDataReportBreakdown = {
+    id: `X-LIVE-${Date.now()}`,
+    dateStr: new Date().toLocaleDateString('el-GR'),
+    timestamp: new Date().toISOString(),
+    closedByEmployeeId: emp?.id || 'MANAGER',
+    closedByEmployeeName: emp?.name || 'Manager',
+    totalCash: myData.totalCash,
+    totalCard: myData.totalCard,
+    totalGrossRevenue: vat.totalGross,
+    net13: vat.net13,
+    vat13: vat.vat13,
+    net24: vat.net24,
+    vat24: vat.vat24,
+    totalNetRevenue: vat.totalNet,
+    totalVatLiability: vat.totalVat,
+    alp11_1Total: myData.alp11_1Total,
+    alp11_1Count: myData.alp11_1Count,
+    apy11_2Total: myData.apy11_2Total,
+    apy11_2Count: myData.apy11_2Count
+  };
+
+  this.printerService.printXReport(snapshot);
 }
+
+  public printSnapshotZReport(z: DailyZReportSnapshot): void {
+    if (!z) return;
+    this.printerService.printZReport(z);
+  }
 
   public printCurrentZReport(): void {
     const vat = this.posService.vatBreakdown();
@@ -215,10 +298,6 @@ export class ShiftReportsComponent implements OnInit, OnDestroy {
       totalVatLiability: vat.totalVat
     };
     this.printSnapshotZReport(snapshot);
-  }
-
-  public printSnapshotZReport(z: DailyZReportSnapshot): void {
-    this.printerService.printZReport(z);
   }
 
   public printVaultReceipt(vault: WaiterVaultSession, handedCash?: number): void {
@@ -296,4 +375,24 @@ public async flushAllShifts(): Promise<void> {
       alert('Σφάλμα κατά το κλείσιμο της βάρδιας.');
     }
   }
+
+  public getShiftForVault(vault: WaiterVaultSession): WorkShiftLog | undefined {
+  if (vault.shiftLogId) {
+    const byId = this.workShiftsList().find(s => s.id === vault.shiftLogId);
+    if (byId) return byId;
+  }
+
+  const active = this.posService.getEmployeeActiveShift(vault.waiterId);
+  if (active) return active;
+
+  return this.workShiftsList().find(
+    s => s.employeeId === vault.waiterId || s.employeeName === vault.waiterName
+  );
+}
+
+public getShiftEstimatedCost(shift: WorkShiftLog | undefined): number {
+  if (!shift || !shift.hourlyRateAtShift) return 0;
+  const hours = this.calculateShiftHours(shift);
+  return Number((hours * shift.hourlyRateAtShift).toFixed(2));
+}
 }

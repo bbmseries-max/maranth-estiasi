@@ -1,8 +1,15 @@
 // src/app/core/services/tenant-context.service.ts
 
-import { Injectable, signal, computed, inject } from '@angular/core';
+import { Injectable, signal, NgZone, computed, inject, OnDestroy } from '@angular/core';
 import { FiscalMode } from '../modals/fiscal.model';
-import { Firestore, doc, onSnapshot, Unsubscribe } from '@angular/fire/firestore';
+import { getApp, getApps } from 'firebase/app';
+import {
+  doc as rawDoc,
+  onSnapshot as rawOnSnapshot,
+  type FirestoreError,
+  type Unsubscribe,
+  getFirestore,
+} from 'firebase/firestore';
 
 export interface StoreSubscriptionSnapshot {
   tier?: string;
@@ -35,101 +42,61 @@ export interface StoreProfile {
 @Injectable({
   providedIn: 'root'
 })
-export class TenantContextService {
-  private readonly firestore = inject(Firestore, { optional: true });
-  private tenantDocUnsub: Unsubscribe | null = null;
+export class TenantContextService implements OnDestroy {
+  private readonly ngZone = inject(NgZone);
   private fiscalSettingsVersion = signal<number>(0);
+  private tenantDocUnsub: Unsubscribe | null = null;
+  private subscribedTenantId: string | null = null;
 
-  private loadLocalFiscalSettings(tenantId: string, storeId: string): {
-    fiscalMode: FiscalMode;
-    fhmEndpoint: string;
-    fhmPayloadFormat: 'json' | 'form';
-  } {
-    try {
-      const raw = localStorage.getItem(`maranth_estiasi_fiscal_${tenantId}_${storeId}`);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        return {
-          fiscalMode: parsed.fiscalMode || 'NONE',
-          fhmEndpoint: parsed.fhmEndpoint || 'http://127.0.0.1:18080/fhm/issue',
-          fhmPayloadFormat: parsed.fhmPayloadFormat || 'json',
-        };
-      }
-    } catch {}
-    return {
-      fiscalMode: 'NONE',
-      fhmEndpoint: 'http://127.0.0.1:18080/fhm/issue',
-      fhmPayloadFormat: 'json',
-    };
-  }
-
-  public updateActiveStoreFiscal(settings: {
-    fiscalMode: FiscalMode;
-    fhmEndpoint: string;
-    fhmPayloadFormat: 'json' | 'form';
-  }): void {
-    const tenant = this.currentTenantId();
-    const store = this.currentStoreId();
-    localStorage.setItem(
-      `maranth_estiasi_fiscal_${tenant}_${store}`,
-      JSON.stringify(settings)
-    );
-    this.fiscalSettingsVersion.update((v) => v + 1);
-  }
+  private static readonly DEFAULT_FISCAL = {
+    fiscalMode: 'NONE' as FiscalMode,
+    fhmEndpoint: 'http://127.0.0.1:18080/fhm/issue',
+    fhmPayloadFormat: 'json' as const,
+  };
 
   public readonly registeredStores: StoreProfile[] = [
-    {
-      tenantId: 'tirane-kafe-1974',
-      storeId: 'store-2',
-      name: 'Tiranë Kafe 1974',
-      badge: 'TK',
-      city: 'Tiranë',
-      icon: '☕',
-      themeColor: 'amber',
-      afm: '',
-      doy: '',
-      address: 'Tiranë'
-    },
-    {
-      tenantId: 'coffee-shop-demo',
-      storeId: 'store-1',
-      name: 'Demo Estiasi (Showcase)',
-      badge: 'DEMO',
-      city: 'Live Demo',
-      icon: '✨',
-      themeColor: 'sky',
-      afm: '',
-      doy: 'Α΄ Αθηνών',
-      address: 'Λεωφ. Δημοκρατίας 1, Αθήνα',
-      phone: '210 0000000',
-      isDemo: true,
-      subscription: {
-        tier: 'PUBLIC_DEMO_7D',
-        status: 'ACTIVE'
-      }
-    },
-    {
-      tenantId: 'beach-bar-test',
-      storeId: 'store-1',
-      name: 'Beach Bar Test',
-      badge: 'BB',
-      city: 'Athens',
-      icon: '🏖️',
-      themeColor: 'emerald',
-      afm: '000000000',
-      doy: 'Γλυφάδας',
-      address: 'Παραλιακή 12, Γλυφάδα'
+  {
+    tenantId: 'coffee-shop-demo',
+    storeId: 'coffee-shop-demo',
+    name: 'Coffee shop demo',
+    badge: 'DEMO',
+    city: 'Athens',
+    icon: '☕',
+    themeColor: 'sky',
+    isDemo: true,
+    isActive: true,
+    subscription: {
+      tier: 'ENTERPRISE',
+      status: 'ACTIVE',
+      trialStartsOnFirstOpen: false
     }
-  ];
+  },
+  {
+    tenantId: 'caffe-one',
+    storeId: 'caffe-one',
+    name: 'Caffe one',
+    badge: 'CO',
+    city: 'Athens',
+    icon: '✨',
+    themeColor: 'emerald',
+    isActive: true,
+    subscription: {
+      tier: 'PAID_ANNUAL',
+      status: 'ACTIVE',
+      validUntil: '2027-11-29T23:59:59Z',
+      trialStartsOnFirstOpen: false
+    }
+  }
+];
 
   private readonly defaultStore = this.registeredStores[1]; // Safe Showcase Demo fallback
 
   public currentTenantId = signal<string>(
-    localStorage.getItem('active_tenant_id') || this.defaultStore.tenantId
+    this.readStorage('active_tenant_id') || this.defaultStore.tenantId
   );
 
   public currentStoreId = signal<string>(
-    localStorage.getItem('active_store_id') || this.defaultStore.storeId
+    this.readStorage('active_store_id') || this.resolveStoreId(this.currentTenantId())
   );
 
   // Live Firestore tenant profile fetched from /tenants/{tenantId}
@@ -138,20 +105,17 @@ export class TenantContextService {
   public activeStore = computed<StoreProfile>(() => {
     this.fiscalSettingsVersion(); // track local updates
     const tenant = this.currentTenantId();
-    const store = this.currentStoreId();
+    const store = this.resolveStoreId(tenant, this.currentStoreId());
     const fiscal = this.loadLocalFiscalSettings(tenant, store);
 
     const liveProfile = this.firestoreTenantProfile();
     if (liveProfile && liveProfile.tenantId === tenant) {
-      return { ...liveProfile, ...fiscal };
+      return { ...liveProfile, storeId: liveProfile.storeId || store, ...fiscal };
     }
 
-    const staticMatch =
-      this.registeredStores.find(s => s.tenantId === tenant && (!store || s.storeId === store)) ||
-      this.registeredStores.find(s => s.tenantId === tenant);
-
+    const staticMatch = this.registeredStores.find(s => s.tenantId === tenant);
     if (staticMatch) {
-      return { ...staticMatch, ...fiscal };
+      return { ...staticMatch, storeId: store, ...fiscal };
     }
 
     const cleanTitle = tenant
@@ -161,7 +125,7 @@ export class TenantContextService {
 
     return {
       tenantId: tenant,
-      storeId: store || tenant,
+      storeId: store,
       name: cleanTitle || this.defaultStore.name,
       badge: (tenant.slice(0, 2) || 'ST').toUpperCase(),
       city: '',
@@ -186,8 +150,7 @@ export class TenantContextService {
 
     // 1. Per-device 7-day clock (PUBLIC_DEMO_7D or coffee-shop-demo)
     if (tier === 'PUBLIC_DEMO_7D' || slug === 'coffee-shop-demo') {
-      const key = `maranth_estiasi_device_trial_until_${slug}`;
-      const raw = typeof window !== 'undefined' ? window.localStorage.getItem(key) : null;
+      const raw = this.readStorage(`maranth_estiasi_device_trial_until_${slug}`);
       if (raw) {
         const expiryMs = Number(raw);
         if (!Number.isNaN(expiryMs) && expiryMs > 0) {
@@ -216,69 +179,146 @@ export class TenantContextService {
     }
   }
 
-  private loadCachedProfile(): StoreProfile | null {
-    try {
-      const raw = localStorage.getItem('active_tenant_profile');
-      return raw ? JSON.parse(raw) : null;
-    } catch {
-      return null;
+  /**
+   * Single source of truth for storeId resolution:
+   * explicit storeId -> built-in store profile -> 1-shop-per-tenant fallback (tenantId)
+   */
+  public resolveStoreId(tenantId: string, _explicitStoreId?: string | null): string {
+  const cleanTenant = tenantId.trim().toLowerCase();
+  return cleanTenant;
+}
+
+  private readStorage(key: string): string | null {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(key) : null;
+  }
+
+  private writeStorage(key: string, value: string): void {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(key, value);
     }
   }
+
+  private removeStorage(key: string): void {
+    if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(key);
+    }
+  }
+
+  private loadLocalFiscalSettings(tenantId: string, storeId: string) {
+    try {
+      const raw = this.readStorage(`maranth_estiasi_fiscal_${tenantId}_${storeId}`);
+      if (!raw) return { ...TenantContextService.DEFAULT_FISCAL };
+      const parsed = JSON.parse(raw);
+      return {
+        fiscalMode: parsed.fiscalMode || TenantContextService.DEFAULT_FISCAL.fiscalMode,
+        fhmEndpoint: parsed.fhmEndpoint || TenantContextService.DEFAULT_FISCAL.fhmEndpoint,
+        fhmPayloadFormat: parsed.fhmPayloadFormat || TenantContextService.DEFAULT_FISCAL.fhmPayloadFormat,
+      };
+    } catch {
+      return { ...TenantContextService.DEFAULT_FISCAL };
+    }
+  }
+
+  public updateActiveStoreFiscal(settings: {
+    fiscalMode: FiscalMode;
+    fhmEndpoint: string;
+    fhmPayloadFormat: 'json' | 'form';
+  }): void {
+    const tenant = this.currentTenantId();
+    const store = this.currentStoreId();
+    this.writeStorage(`maranth_estiasi_fiscal_${tenant}_${store}`, JSON.stringify(settings));
+    this.fiscalSettingsVersion.update((v) => v + 1);
+  }
+
+  private loadCachedProfile(): StoreProfile | null {
+  try {
+    const expectedTenant = this.readStorage('active_tenant_id');
+    const raw = this.readStorage('active_tenant_profile');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoreProfile;
+    if (expectedTenant && parsed?.tenantId && parsed.tenantId !== expectedTenant) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
   /**
    * Subscribes to /tenants/{tenantId} in maranth-hub Firestore for live Z-Report & receipt branding
    */
   public subscribeToTenantProfile(tenantId: string): void {
-    if (this.tenantDocUnsub) {
-      this.tenantDocUnsub();
-      this.tenantDocUnsub = null;
+    if (this.tenantDocUnsub && this.subscribedTenantId === tenantId) {
+      return;
     }
 
-    if (!this.firestore || !tenantId) return;
+    this.teardownTenantSubscription();
+    if (!tenantId) return;
 
-    const tenantRef = doc(this.firestore, 'tenants', tenantId);
-    this.tenantDocUnsub = onSnapshot(
-      tenantRef,
-      (snap) => {
-        if (!snap.exists()) return;
+    try {
+      const db = getApps().length > 0 ? getFirestore(getApp()) : null;
+      if (!db) return;
 
-        const data = snap.data() as Record<string, any>;
-        const resolvedName = String(data['name'] || data['clientName'] || tenantId).trim();
-        const resolvedStoreId = String(data['storeId'] || tenantId).trim();
-        const words = resolvedName.split(/\s+/).filter(Boolean);
-        const badge = words.length >= 2
-          ? `${words[0][0]}${words[1][0]}`.toUpperCase()
-          : resolvedName.slice(0, 2).toUpperCase();
+      this.subscribedTenantId = tenantId;
+      const tenantRef = rawDoc(db, 'tenants', tenantId);
 
-        const profile: StoreProfile = {
-          tenantId,
-          storeId: resolvedStoreId,
-          name: resolvedName,
-          badge,
-          city: String(data['city'] || '').trim(),
-          icon: '🏪',
-          themeColor: 'emerald',
-          afm: String(data['afm'] || data['taxNumber'] || '').trim(),
-          doy: String(data['doy'] || '').trim(),
-          address: String(data['address'] || '').trim(),
-          phone: String(data['phone'] || data['contactPhone'] || '').trim(),
-          isDemo: tenantId === 'coffee-shop-demo',
-          isActive: data['isActive'] !== false,
-          subscription: data['subscription'] || undefined
-        };
+      this.tenantDocUnsub = rawOnSnapshot(
+        tenantRef,
+        (snap) => {
+          if (!snap.exists()) return;
+          this.ngZone.run(() => {
+            const data = snap.data() as Record<string, any>;
+            const resolvedName = String(data['name'] || data['clientName'] || tenantId).trim();
+            const resolvedStoreId = this.resolveStoreId(tenantId, data['storeId']);
+            const words = resolvedName.split(/\s+/).filter(Boolean);
+            const badge = words.length >= 2
+              ? `${words[0][0]}${words[1][0]}`.toUpperCase()
+              : resolvedName.slice(0, 2).toUpperCase();
 
-        this.firestoreTenantProfile.set(profile);
-        localStorage.setItem('active_tenant_profile', JSON.stringify(profile));
+            const profile: StoreProfile = {
+              tenantId,
+              storeId: resolvedStoreId,
+              name: resolvedName,
+              badge,
+              city: String(data['city'] || '').trim(),
+              icon: '🏪',
+              themeColor: 'emerald',
+              afm: String(data['afm'] || data['taxNumber'] || '').trim(),
+              doy: String(data['doy'] || '').trim(),
+              address: String(data['address'] || '').trim(),
+              phone: String(data['phone'] || data['contactPhone'] || '').trim(),
+              isDemo: tenantId === 'coffee-shop-demo',
+              isActive: data['isActive'] !== false,
+              subscription: data['subscription'] || undefined
+            };
 
-        if (data['storeId'] && this.currentStoreId() !== data['storeId']) {
-          this.currentStoreId.set(data['storeId']);
-          localStorage.setItem('active_store_id', data['storeId']);
+            this.firestoreTenantProfile.set(profile);
+            this.writeStorage('active_tenant_profile', JSON.stringify(profile));
+
+            if (this.currentStoreId() !== resolvedStoreId) {
+              this.currentStoreId.set(resolvedStoreId);
+              this.writeStorage('active_store_id', resolvedStoreId);
+            }
+          });
+        },
+        (err: FirestoreError) => {
+          console.warn(`[TenantContextService] Could not stream /tenants/${tenantId}:`, err);
         }
-      },
-      (err) => {
-        console.warn(`[TenantContextService] Could not stream /tenants/${tenantId}:`, err);
-      }
-    );
+      );
+    } catch (err) {
+      console.error('[TenantContextService] Failed to attach tenant listener:', err);
+    }
+  }
+
+  private teardownTenantSubscription(): void {
+    this.tenantDocUnsub?.();
+    this.tenantDocUnsub = null;
+    this.subscribedTenantId = null;
+  }
+
+  ngOnDestroy(): void {
+    this.teardownTenantSubscription();
   }
 
   /**
@@ -288,20 +328,18 @@ export class TenantContextService {
     const cleanTenant = tenantId.trim().toLowerCase();
     if (!cleanTenant) return;
 
-    const builtIn = this.registeredStores.find(s => s.tenantId === cleanTenant);
-    const resolvedStoreId = storeId?.trim() || builtIn?.storeId || cleanTenant;
-
+    const resolvedStoreId = this.resolveStoreId(cleanTenant, storeId);
     const changed = this.currentTenantId() !== cleanTenant;
 
     this.currentTenantId.set(cleanTenant);
     this.currentStoreId.set(resolvedStoreId);
 
-    localStorage.setItem('active_tenant_id', cleanTenant);
-    localStorage.setItem('active_store_id', resolvedStoreId);
+    this.writeStorage('active_tenant_id', cleanTenant);
+    this.writeStorage('active_store_id', resolvedStoreId);
 
     if (changed) {
-      localStorage.removeItem('current_employee');
-      localStorage.removeItem('maranth_pos_employee');
+      this.removeStorage('current_employee');
+      this.removeStorage('maranth_pos_employee');
     }
 
     this.subscribeToTenantProfile(cleanTenant);

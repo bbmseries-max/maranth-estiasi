@@ -1,7 +1,6 @@
 // src/app/core/modals/financial.modal.ts
 
 import { TableOrderItem } from './order.modal';
-import { WorkShiftLog } from './shift.modal';
 
 export interface WaiterVaultSession {
   id: string;
@@ -54,16 +53,24 @@ export interface DailyZReportSnapshot {
   totalVatLiability: number;
 }
 
+export type PaymentMethod = 'CASH' | 'CARD' | 'SPLIT' ;
+export type FiscalSyncStatus = 'PENDING' | 'SENT' | 'FAILED' | 'SKIPPED';
+
 export interface SaleRecord {
   id: string;
-  tenantId?: string;
-  storeId?: string;
+  tenantId: string;
+  storeId?: string; // Mirror of tenantId in 1-Shop = 1-Tenant
   orderId: string;
+  idempotencyKey?: string;
   tableId: string;
   tableNumber: number;
   waiterId: string;
   waiterName: string;
-  paymentMethod: 'CASH' | 'CARD' | 'DEBT';
+  paymentMethod: PaymentMethod;
+  cashAmount?: number; // Useful for SPLIT / mixed receipts
+  cardAmount?: number; // Useful for SPLIT / mixed receipts
+  fiscalStatus?: FiscalSyncStatus;
+  fiscalTxId?: string;
   items: TableOrderItem[];
   subtotalNet: number;
   totalTax: number;

@@ -108,6 +108,15 @@
               {{ fhmBridge.status() === 'online' ? 'FHM OK' : fhmBridge.status() === 'checking' ? 'FHM...' : 'FHM OFFLINE' }}
             </span>
           </button>
+          @if (posService.currentEmployee() && !posService.hasOpenVaultForCurrentEmployee()) {
+  <button
+    type="button"
+    class="btn-start-vault"
+    (click)="posService.requestOpenVaultModal('Ανοίξτε ταμείο για να ξεκινήσετε βάρδια / πωλήσεις.')"
+  >
+    Άνοιγμα Ταμείου
+  </button>
+}
 
           @if (showBridgeMenu()) {
             <div class="absolute right-0 mt-2 w-64 rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-3 z-50 text-xs text-slate-200 space-y-2">

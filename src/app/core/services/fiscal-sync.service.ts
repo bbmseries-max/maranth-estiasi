@@ -15,6 +15,10 @@ export interface LocalFhmResponse {
   errorMessage?: string;
 }
 
+export function isLocalFhmMode(mode: FiscalMode | undefined): boolean {
+  return mode === 'FHM' || mode === 'FISCAL_EXS2';
+}
+
 @Injectable({
   providedIn: 'root',
 })
@@ -178,6 +182,15 @@ export class FiscalSyncService {
       return [];
     }
   }
+
+  private getQueueKey(): string {
+  const tenantId = (
+    this.tenantContext.currentTenantId?.() ||
+    localStorage.getItem('active_tenant_id') ||
+    'coffee-shop-demo'
+  ).trim();
+  return `${this.QUEUE_KEY}_${tenantId}`;
+}
 
   private writeQueue(items: FiscalTransaction[]): void {
     localStorage.setItem(this.QUEUE_KEY, JSON.stringify(items));

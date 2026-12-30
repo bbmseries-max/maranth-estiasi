@@ -3,7 +3,7 @@
 import { Injectable, inject } from '@angular/core';
 import { DailyZReportSnapshot, WaiterVaultSession } from '../modals/restaurant-pos.modals';
 import { TenantContextService } from './tenant-context.service';
-import { FiscalTransaction, FiscalMode } from '../modals/fiscal.model';
+import { FiscalTransaction } from '../modals/fiscal.model';
 
 @Injectable({
   providedIn: 'root'
@@ -135,110 +135,6 @@ export class ThermalPrinterService {
   }
 
   /**
-   * Prints 80mm Official Daily Z-Report Snapshot
-   */
-  public printZReport(z: DailyZReportSnapshot): void {
-    const printWin = window.open('', '_blank', 'width=400,height=650');
-    if (printWin) {
-      printWin.document.write(`
-        <!DOCTYPE html>
-        <html lang="el">
-        <head>
-          <meta charset="UTF-8">
-          <title>Z-REPORT - ${z.dateStr}</title>
-          <style>
-            @page { size: 80mm auto; margin: 0; }
-            body {
-              font-family: 'Courier New', Courier, monospace;
-              width: 72mm;
-              margin: 0 auto;
-              padding: 12px 4px;
-              color: #000;
-              font-size: 12px;
-              line-height: 1.3;
-            }
-            .text-center { text-align: center; }
-            .font-bold { font-weight: bold; }
-            .divider { border-top: 1px dashed #000; margin: 8px 0; }
-            .item-row { display: flex; justify-content: space-between; margin-bottom: 4px; }
-            .header-title { font-size: 16px; font-weight: bold; }
-          </style>
-        </head>
-        <body>
-          ${this.getStoreHeaderHtml('ΗΜΕΡΗΣΙΑ ΑΝΑΦΟΡΑ Z-REPORT')}
-          <div class="divider"></div>
-          <div><strong>Ημερομηνία:</strong> ${z.dateStr}</div>
-          <div><strong>Έκδοση:</strong> ${new Date(z.timestamp).toLocaleString('el-GR')}</div>
-          <div><strong>Υπεύθυνος:</strong> ${z.closedByEmployeeName}</div>
-          <div class="divider"></div>
-          <div class="text-center font-bold">--- ΑΝΑΛΥΣΗ ΕΙΣΠΡΑΞΕΩΝ ---</div>
-          <div class="item-row">
-            <span>Εισπράξεις Μετρητών:</span>
-            <span>€${z.totalCash.toFixed(2)}</span>
-          </div>
-          <div class="item-row">
-            <span>Εισπράξεις Καρτών (POS):</span>
-            <span>€${z.totalCard.toFixed(2)}</span>
-          </div>
-          <div class="item-row font-bold">
-            <span>ΣΥΝΟΛΟ ΤΖΙΡΟΥ:</span>
-            <span>€${z.totalGrossRevenue.toFixed(2)}</span>
-          </div>
-          <div class="divider"></div>
-          <div class="text-center font-bold">--- ΑΝΑΛΥΣΗ ΦΠΑ ---</div>
-          <div class="item-row">
-            <span>Καθαρά 13%:</span>
-            <span>€${z.net13.toFixed(2)}</span>
-          </div>
-          <div class="item-row">
-            <span>ΦΠΑ 13%:</span>
-            <span>€${z.vat13.toFixed(2)}</span>
-          </div>
-          <div class="item-row">
-            <span>Καθαρά 24%:</span>
-            <span>€${z.net24.toFixed(2)}</span>
-          </div>
-          <div class="item-row">
-            <span>ΦΠΑ 24%:</span>
-            <span>€${z.vat24.toFixed(2)}</span>
-          </div>
-          <div class="divider"></div>
-          <div class="item-row font-bold">
-            <span>ΣΥΝΟΛΟ ΚΑΘΑΡΗΣ ΑΞΙΑΣ:</span>
-            <span>€${z.totalNetRevenue.toFixed(2)}</span>
-          </div>
-          <div class="item-row font-bold">
-            <span>ΣΥΝΟΛΟ ΦΠΑ:</span>
-            <span>€${z.totalVatLiability.toFixed(2)}</span>
-          </div>
-          <div class="divider"></div>
-          <div class="text-center font-bold">--- ΑΝΑΛΥΣΗ myDATA (11.1 / 11.2) ---</div>
-          <div class="item-row">
-            <span>11.1 ΑΛΠ (Takeaway / Λιανική) [${(z as any).alp11_1Count || 0}]:</span>
-            <span>€${Number((z as any).alp11_1Total || 0).toFixed(2)}</span>
-          </div>
-          <div class="item-row">
-            <span>11.2 ΑΠΥ (Εστίαση / Τραπέζια) [${(z as any).apy11_2Count || 0}]:</span>
-            <span>€${Number((z as any).apy11_2Total || 0).toFixed(2)}</span>
-          </div>
-          <div class="divider"></div>
-          <div class="text-center" style="margin-top: 15px; font-size: 10px;">
-            *** ΤΕΛΟΣ ΗΜΕΡΗΣΙΑΣ ΑΝΑΦΟΡΑΣ Z ***
-          </div>
-          <script>
-            window.onload = function() {
-              window.print();
-              setTimeout(function() { window.close(); }, 500);
-            };
-          </script>
-        </body>
-        </html>
-      `);
-      printWin.document.close();
-    }
-  }
-
-  /**
    * Prints 80mm Table Bill / Proforma Receipt (Προτιμολόγιο / Λογαριασμός)
    */
   public printTableBillReceipt(
@@ -345,6 +241,130 @@ export class ThermalPrinterService {
       `);
       printWin.document.close();
     }
+  }
+
+  /**
+   * Prints 80mm X-Report (interim/preview) or Z-Report (final day-close snapshot)
+   */
+  public printReport(z: DailyZReportSnapshot, mode: 'X' | 'Z' = 'Z'): void {
+    const isX = mode === 'X';
+    const docTitle = isX ? `X-REPORT - ${z.dateStr}` : `Z-REPORT - ${z.dateStr}`;
+    const headerSubtitle = isX
+      ? 'ΕΝΔΙΑΜΕΣΗ ΑΝΑΦΟΡΑ X-REPORT (ΜΗ ΤΕΛΙΚΗ)'
+      : 'ΗΜΕΡΗΣΙΑ ΑΝΑΦΟΡΑ Z-REPORT';
+    const footerLabel = isX
+      ? '*** ΤΕΛΟΣ ΕΝΔΙΑΜΕΣΗΣ ΑΝΑΦΟΡΑΣ X ***'
+      : '*** ΤΕΛΟΣ ΗΜΕΡΗΣΙΑΣ ΑΝΑΦΟΡΑΣ Z ***';
+
+    const printWin = window.open('', '_blank', 'width=400,height=650');
+    if (!printWin) {
+      console.warn(`[ThermalPrinter] Popup blocked for ${mode}-Report.`);
+      return;
+    }
+
+    printWin.document.write(`
+      <!DOCTYPE html>
+      <html lang="el">
+      <head>
+        <meta charset="UTF-8">
+        <title>${docTitle}</title>
+        <style>
+          @page { size: 80mm auto; margin: 0; }
+          body {
+            font-family: 'Courier New', Courier, monospace;
+            width: 72mm;
+            margin: 0 auto;
+            padding: 12px 4px;
+            color: #000;
+            font-size: 12px;
+            line-height: 1.3;
+          }
+          .text-center { text-align: center; }
+          .font-bold { font-weight: bold; }
+          .divider { border-top: 1px dashed #000; margin: 8px 0; }
+          .item-row { display: flex; justify-content: space-between; margin-bottom: 4px; }
+          .header-title { font-size: 16px; font-weight: bold; }
+        </style>
+      </head>
+      <body>
+        ${this.getStoreHeaderHtml(headerSubtitle)}
+        <div class="divider"></div>
+        <div><strong>Ημερομηνία:</strong> ${z.dateStr}</div>
+        <div><strong>Έκδοση:</strong> ${new Date(z.timestamp).toLocaleString('el-GR')}</div>
+        <div><strong>Υπεύθυνος:</strong> ${z.closedByEmployeeName}</div>
+        <div class="divider"></div>
+        <div class="text-center font-bold">--- ΑΝΑΛΥΣΗ ΕΙΣΠΡΑΞΕΩΝ ---</div>
+        <div class="item-row">
+          <span>Εισπράξεις Μετρητών:</span>
+          <span>€${z.totalCash.toFixed(2)}</span>
+        </div>
+        <div class="item-row">
+          <span>Εισπράξεις Καρτών (POS):</span>
+          <span>€${z.totalCard.toFixed(2)}</span>
+        </div>
+        <div class="item-row font-bold">
+          <span>ΣΥΝΟΛΟ ΤΖΙΡΟΥ:</span>
+          <span>€${z.totalGrossRevenue.toFixed(2)}</span>
+        </div>
+        <div class="divider"></div>
+        <div class="text-center font-bold">--- ΑΝΑΛΥΣΗ ΦΠΑ ---</div>
+        <div class="item-row">
+          <span>Καθαρά 13%:</span>
+          <span>€${z.net13.toFixed(2)}</span>
+        </div>
+        <div class="item-row">
+          <span>ΦΠΑ 13%:</span>
+          <span>€${z.vat13.toFixed(2)}</span>
+        </div>
+        <div class="item-row">
+          <span>Καθαρά 24%:</span>
+          <span>€${z.net24.toFixed(2)}</span>
+        </div>
+        <div class="item-row">
+          <span>ΦΠΑ 24%:</span>
+          <span>€${z.vat24.toFixed(2)}</span>
+        </div>
+        <div class="divider"></div>
+        <div class="item-row font-bold">
+          <span>ΣΥΝΟΛΟ ΚΑΘΑΡΗΣ ΑΞΙΑΣ:</span>
+          <span>€${z.totalNetRevenue.toFixed(2)}</span>
+        </div>
+        <div class="item-row font-bold">
+          <span>ΣΥΝΟΛΟ ΦΠΑ:</span>
+          <span>€${z.totalVatLiability.toFixed(2)}</span>
+        </div>
+        <div class="divider"></div>
+        <div class="text-center font-bold">--- ΑΝΑΛΥΣΗ myDATA (11.1 / 11.2) ---</div>
+        <div class="item-row">
+          <span>11.1 ΑΛΠ (Takeaway / Λιανική) [${(z as any).alp11_1Count || 0}]:</span>
+          <span>€${Number((z as any).alp11_1Total || 0).toFixed(2)}</span>
+        </div>
+        <div class="item-row">
+          <span>11.2 ΑΠΥ (Εστίαση / Τραπέζια) [${(z as any).apy11_2Count || 0}]:</span>
+          <span>€${Number((z as any).apy11_2Total || 0).toFixed(2)}</span>
+        </div>
+        <div class="divider"></div>
+        <div class="text-center" style="margin-top: 15px; font-size: 10px;">
+          ${footerLabel}
+        </div>
+        <script>
+          window.onload = function() {
+            window.print();
+            setTimeout(function() { window.close(); }, 500);
+          };
+        </script>
+      </body>
+      </html>
+    `);
+    printWin.document.close();
+  }
+
+  public printXReport(z: DailyZReportSnapshot): void {
+    this.printReport(z, 'X');
+  }
+
+  public printZReport(z: DailyZReportSnapshot): void {
+    this.printReport(z, 'Z');
   }
 
   public printFiscalReceipt(

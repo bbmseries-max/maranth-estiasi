@@ -148,9 +148,11 @@ async onConfirmOpenVault(startingFloat: number): Promise<void> {
     const activeVaults = this.posService.activeVaultSessions();
 
     if (activeVaults.length === 0) {
-      alert('Δεν υπάρχει ενεργό ταμείο σερβιτόρου.');
-      return;
-    }
+  this.posService.requestOpenVaultModal(
+    'Δεν υπάρχει ενεργό ταμείο σερβιτόρου. Ανοίξτε ταμείο πριν την εξόφληση.'
+  );
+  return;
+}
 
     if (activeVaults.length === 1) {
       this.posService.settleTablePayment(tableId, method, activeVaults[0].id);
@@ -160,7 +162,14 @@ async onConfirmOpenVault(startingFloat: number): Promise<void> {
     this.selectingVaultForSettlement.set({ tableId, method });
   }
 
+  private runSettlement(tableId: string, method: 'CASH' | 'CARD', vaultId?: string): void {
+  void this.posService.settleTablePayment(tableId, method, vaultId).catch((err) => {
+    console.error('[FloorPlan] Settlement failed:', err);
+  });
+}
+
   public confirmVaultSelection(vaultId: string): void {
+    
     const target = this.selectingVaultForSettlement();
     if (target) {
       this.posService.settleTablePayment(target.tableId, target.method, vaultId);
@@ -257,42 +266,59 @@ async onConfirmOpenVault(startingFloat: number): Promise<void> {
     const activeVaults = this.posService.activeVaultSessions();
     const isManagerRole = ['MANAGER', 'ADMIN', 'OWNER'].includes(String(currentEmp?.role || '').toUpperCase());
     const slug = this.tenantContext.currentTenantId() || 'coffee-shop-demo';
+    const tenantVaults = activeVaults.filter(
+      v => v.status === 'OPEN' && (!slug || v.tenantId === slug)
+   );
 
-    if (!myVault && isManagerRole && activeVaults.length > 0) {
-      const selectedVaultId = this.promptSelectActiveWaiterVault(activeVaults);
-      if (selectedVaultId) {
-        await this.posService.settleTablePayment(tableId, method, selectedVaultId);
-        this.router.navigate(['/t', slug, 'floor-plan'], { replaceUrl: true });
-      }
-      return;
+    try {
+  if (!myVault && isManagerRole && tenantVaults.length > 0) {
+    const selectedVaultId = this.promptSelectActiveWaiterVault(tenantVaults);
+    if (selectedVaultId) {
+      await this.posService.settleTablePayment(tableId, method, selectedVaultId);
+      await this.router.navigate(['/t', slug, 'floor-plan'], { replaceUrl: true });
     }
+    return;
+  }
 
-    await this.posService.settleTablePayment(tableId, method);
-    this.router.navigate(['/t', slug, 'floor-plan'], { replaceUrl: true });
+  await this.posService.settleTablePayment(tableId, method);
+  await this.router.navigate(['/t', slug, 'floor-plan'], { replaceUrl: true });
+} catch (err) {
+  console.error('[FloorPlan] processPayment failed:', err);
+}
   }
 
   private promptSelectActiveWaiterVault(activeVaults: WaiterVaultSession[]): string | null {
-    if (!activeVaults || activeVaults.length === 0) {
-      alert('Δεν υπάρχει ενεργό ταμείο σερβιτόρου.');
+    const slug = this.tenantContext.currentTenantId() || 'coffee-shop-demo';
+    const vaults = (activeVaults || []).filter(
+      v => v.status === 'OPEN' && (!slug || v.tenantId === slug)
+    );
+
+    if (vaults.length === 0) {
+      this.posService.requestOpenVaultModal(
+        'Δεν υπάρχει ενεργό ταμείο σερβιτόρου. Ανοίξτε ταμείο πριν την εξόφληση.'
+      );
       return null;
     }
 
-    if (activeVaults.length === 1) {
-      return activeVaults[0].id;
+    if (vaults.length === 1) {
+      return vaults[0].id;
     }
 
-    const vaultListText = activeVaults
+    const vaultListText = vaults
       .map((v, index) => `${index + 1}. ${v.waiterName} (€${(v.cashCollected || 0).toFixed(2)})`)
       .join('\n');
 
-    const input = prompt(`Επιλέξτε Ταμείο:\n\n${vaultListText}\n\nΑριθμός (1-${activeVaults.length}):`);
-    if (input !== null) {
-      const selectedIndex = parseInt(input.trim(), 10) - 1;
-      if (!isNaN(selectedIndex) && activeVaults[selectedIndex]) {
-        return activeVaults[selectedIndex].id;
-      }
+    const input = prompt(`Επιλέξτε Ταμείο:\n\n${vaultListText}\n\nΑριθμός (1-${vaults.length}):`);
+    if (input === null) {
+      return null;
     }
 
+    const selectedIndex = Number.parseInt(input.trim(), 10) - 1;
+    if (Number.isInteger(selectedIndex) && selectedIndex >= 0 && selectedIndex < vaults.length) {
+      return vaults[selectedIndex].id;
+    }
+
+    alert('Μη έγκυρη επιλογή ταμείου.');
     return null;
   }
 
@@ -302,6 +328,25 @@ async onConfirmOpenVault(startingFloat: number): Promise<void> {
       event.stopImmediatePropagation();
     }
     this.closingVault.set(vault);
+  }
+
+  public openMyVaultClosure(): void {
+    const emp = this.authShiftService.currentEmployee() || this.posService.currentEmployee();
+    if (!emp) return;
+
+    const tenantId = this.tenantContext.currentTenantId();
+    const myVault = this.posService.activeVaultSessions().find(
+      v =>
+        v.status === 'OPEN' &&
+        (!tenantId || v.tenantId === tenantId) &&
+        (v.waiterId === emp.id || v.waiterName === emp.name)
+    );
+
+    if (myVault) {
+      this.openVaultClosure(myVault);
+    } else {
+      alert('Δεν βρέθηκε ανοιχτό ταμείο για τον τρέχοντα χρήστη.');
+    }
   }
 
   public async handleShiftClosure(event: {
@@ -393,20 +438,5 @@ async onConfirmOpenVault(startingFloat: number): Promise<void> {
       const valB = String(b.tableNumber ?? b.number ?? '');
       return valA.localeCompare(valB, undefined, { numeric: true, sensitivity: 'base' });
     });
-  }
-
-  public openMyVaultClosure(): void {
-    const emp = this.authShiftService.currentEmployee() || this.posService.currentEmployee();
-    if (!emp) return;
-
-    const myVault = this.posService.activeVaultSessions().find(
-      v => v.status === 'OPEN' && (v.waiterId === emp.id || v.waiterName === emp.name)
-    );
-
-    if (myVault) {
-      this.openVaultClosure(myVault);
-    } else {
-      alert('Δεν βρέθηκε ανοιχτό ταμείο για τον τρέχοντα χρήστη.');
-    }
   }
 }
